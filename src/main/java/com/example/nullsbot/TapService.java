@@ -29,6 +29,7 @@ public class TapService extends AccessibilityService {
     private static final int[] COST = {5, 3, 2, 4, 5, 4, 4, 1, 5};
     private int nextSlot = 0;
     private int enemySide = -1;          // -1 yok, 0 sol, 1 sağ
+    private int farSide = -1;            // rakip kendi sahasındaysa: 0 sol, 1 sağ
     private boolean leftTower = true;
     private boolean rightTower = true;
     private long lastPlay = 0;
@@ -75,8 +76,10 @@ public class TapService extends AccessibilityService {
         for (int card : hand) {
             text.append(card < 0 ? "?" : Cards.NAMES[card]).append(' ');
         }
-        text.append("\nRakip: ")
-                .append(enemySide < 0 ? "yok" : enemySide == 0 ? "SOL" : "SAĞ")
+        String enemy = "yok";
+        if (enemySide >= 0) enemy = enemySide == 0 ? "SOL" : "SAĞ";
+        else if (farSide >= 0) enemy = farSide == 0 ? "sol uzakta" : "sağ uzakta";
+        text.append("\nRakip: ").append(enemy)
                 .append(" | Kuleler: ").append(leftTower ? "sol " : "")
                 .append(rightTower ? "sağ" : "");
         label.setText(text.toString());
@@ -109,7 +112,8 @@ public class TapService extends AccessibilityService {
                             Bitmap bmp = hw.copy(Bitmap.Config.ARGB_8888, false);
                             elixir = readElixir(bmp);
                             for (int i = 0; i < 4; i++) hand[i] = Cards.identify(bmp, i);
-                            enemySide = findEnemy(bmp);
+                            enemySide = findEnemy(bmp, 850, 1800);
+                            farSide = findEnemy(bmp, 300, 850);
                             leftTower = towerAlive(bmp, 148);
                             rightTower = towerAlive(bmp, 849);
                             updateLabel();
@@ -185,11 +189,18 @@ public class TapService extends AccessibilityService {
                 (int) (y * b.getHeight() / 2576f));
     }
 
-    // Köprü çevresinde ve bizim sahada kırmızı seviye rozeti arar.
-    private int findEnemy(Bitmap b) {
+    // Verilen yükseklik aralığında kırmızı seviye rozeti arar.
+    private int findEnemy(Bitmap b, int top, int bottom) {
         int[] count = {0, 0};
-        for (int y = 850; y < 1800; y += 3) {
+        for (int y = top; y < bottom; y += 3) {
             for (int x = 30; x < 1160; x += 3) {
+                // Sağdaki taç sayacı rakip değil
+                if (x > 1070 && y > 860 && y < 1050) continue;
+                // Rakip kulelerin can çubukları rakip birlik değil
+                if (y > 460 && y < 505
+                        && ((x > 140 && x < 350) || (x > 840 && x < 1050))) continue;
+                // Sol üstteki kendi yazımız
+                if (y < 375 && x < 640) continue;
                 int c = pixel(b, x, y);
                 int r = Color.red(c), g = Color.green(c), bl = Color.blue(c);
                 if (r > 150 && g < 60 && bl > 40 && bl < 120 && r - g > 120) {
@@ -224,6 +235,15 @@ public class TapService extends AccessibilityService {
                 play(w, h, slot, enemySide == 0 ? 330 : 860, 1430);
             }
             return;
+        }
+        if (farSide >= 0 && elixir >= 6) {
+            // Rakip hazırlanıyor: aynı tarafta karşılık ver
+            if (now - lastPlay < 3000) return;
+            int slot = pickSlot(false);
+            if (slot >= 0) {
+                play(w, h, slot, farSide == 0 ? 330 : 860, 1430);
+                return;
+            }
         }
         if (elixir < 8) return;
         int slot = pickSlot(true);
