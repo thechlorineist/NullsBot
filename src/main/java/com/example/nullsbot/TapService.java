@@ -25,7 +25,13 @@ public class TapService extends AccessibilityService {
     private boolean botOn = false;
     private int elixir = 0;
     private final int[] hand = {-1, -1, -1, -1};
+    // Kart iksirleri, Cards.NAMES ile aynı sırada
+    private static final int[] COST = {5, 3, 2, 4, 5, 4, 4, 1, 5};
     private int nextSlot = 0;
+    private int enemySide = -1;          // -1 yok, 0 sol, 1 sağ
+    private boolean leftTower = true;
+    private boolean rightTower = true;
+    private long lastPlay = 0;
     private boolean leftLane = true;
     private final int[] readyCount = {0, 0};
 
@@ -69,6 +75,10 @@ public class TapService extends AccessibilityService {
         for (int card : hand) {
             text.append(card < 0 ? "?" : Cards.NAMES[card]).append(' ');
         }
+        text.append("\nRakip: ")
+                .append(enemySide < 0 ? "yok" : enemySide == 0 ? "SOL" : "SAĞ")
+                .append(" | Kuleler: ").append(leftTower ? "sol " : "")
+                .append(rightTower ? "sağ" : "");
         label.setText(text.toString());
         label.setBackgroundColor(botOn
                 ? Color.argb(200, 0, 120, 0)
@@ -99,10 +109,13 @@ public class TapService extends AccessibilityService {
                             Bitmap bmp = hw.copy(Bitmap.Config.ARGB_8888, false);
                             elixir = readElixir(bmp);
                             for (int i = 0; i < 4; i++) hand[i] = Cards.identify(bmp, i);
+                            enemySide = findEnemy(bmp);
+                            leftTower = towerAlive(bmp, 148);
+                            rightTower = towerAlive(bmp, 849);
                             updateLabel();
                             boolean used = useAbility(bmp);
-                            if (!used && botOn && inGame && elixir >= 8) {
-                                playCard(bmp.getWidth(), bmp.getHeight());
+                            if (!used && botOn && inGame) {
+                                decide(bmp.getWidth(), bmp.getHeight());
                             }
                             bmp.recycle();
                             hw.recycle();
@@ -167,35 +180,98 @@ public class TapService extends AccessibilityService {
         return false;
     }
 
-    private void playCard(int w, int h) {
+    private int pixel(Bitmap b, int x, int y) {
+        return b.getPixel((int) (x * b.getWidth() / 1189f),
+                (int) (y * b.getHeight() / 2576f));
+    }
+
+    // Köprü çevresinde ve bizim sahada kırmızı seviye rozeti arar.
+    private int findEnemy(Bitmap b) {
+        int[] count = {0, 0};
+        for (int y = 850; y < 1800; y += 3) {
+            for (int x = 30; x < 1160; x += 3) {
+                int c = pixel(b, x, y);
+                int r = Color.red(c), g = Color.green(c), bl = Color.blue(c);
+                if (r > 150 && g < 60 && bl > 40 && bl < 120 && r - g > 120) {
+                    count[x < 594 ? 0 : 1]++;
+                }
+            }
+        }
+        int side = count[0] > count[1] ? 0 : 1;
+        return count[side] >= 15 ? side : -1;
+    }
+
+    // Kule ayaktaysa can çubuğunun solunda sarı taç vardır.
+    private boolean towerAlive(Bitmap b, int left) {
+        int yellow = 0;
+        for (int x = left; x < left + 45; x += 3) {
+            for (int y = 458; y < 503; y += 3) {
+                int c = pixel(b, x, y);
+                if (Color.red(c) > 220 && Color.green(c) > 160
+                        && Color.blue(c) < 90) yellow++;
+            }
+        }
+        return yellow >= 25;
+    }
+
+    private void decide(int w, int h) {
+        long now = System.currentTimeMillis();
+        if (enemySide >= 0) {
+            // Savunma: kartı rakibin geldiği tarafa, kulenin önüne koy
+            if (now - lastPlay < 3000) return;
+            int slot = pickSlot(false);
+            if (slot >= 0) {
+                play(w, h, slot, enemySide == 0 ? 330 : 860, 1430);
+            }
+            return;
+        }
+        if (elixir < 8) return;
+        int slot = pickSlot(true);
+        if (slot < 0) return;
+        int card = hand[slot];
+
+        // Kulelerden biri yıkıldıysa ayakta kalana saldır
+        boolean left = leftTower == rightTower ? leftLane : leftTower;
+        leftLane = !leftLane;
+
+        float x = left ? 246 : 941;
+        float y = 1300;                           // köprü
+        if (card == 3) {
+            y = 610;                              // rakip kule
+            if (!leftTower && !rightTower) {
+                x = 594;
+                y = 420;                          // kral kulesi
+            }
+        } else if (card == 1 || card == 4 || card == 5 || card == 8) {
+            x = left ? 400 : 790;                 // geriden destek
+            y = 1750;
+        } else if (card == 6) {
+            x = 594;                              // saha ortası
+            y = 1450;
+        }
+        play(w, h, slot, x, y);
+    }
+
+    private int pickSlot(boolean allowSpell) {
         for (int n = 0; n < 4; n++) {
             int slot = (nextSlot + n) % 4;
             int card = hand[slot];
-            if (card < 0) continue;
-
-            float x = leftLane ? 246 : 941;
-            float y = 1300;                       // köprü
-            if (card == 1 || card == 4 || card == 5 || card == 8) {
-                x = leftLane ? 400 : 790;         // geriden destek
-                y = 1750;
-            } else if (card == 3) {
-                y = 610;                          // rakip kule
-            } else if (card == 6) {
-                x = 594;                          // saha ortası
-                y = 1450;
-            }
-
-            GestureDescription g = new GestureDescription.Builder()
-                    .addStroke(tap(w * (370f + 223.3f * slot) / 1189f,
-                            h * 2345f / 2576f, 0))
-                    .addStroke(tap(w * x / 1189f, h * y / 2576f, 250))
-                    .build();
-            dispatchGesture(g, null, null);
-
-            nextSlot = (slot + 1) % 4;
-            leftLane = !leftLane;
-            return;
+            if (card < 0 || COST[card] > elixir) continue;
+            if (card == 3 && !allowSpell) continue;
+            return slot;
         }
+        return -1;
+    }
+
+    private void play(int w, int h, int slot, float x, float y) {
+        GestureDescription g = new GestureDescription.Builder()
+                .addStroke(tap(w * (370f + 223.3f * slot) / 1189f,
+                        h * 2345f / 2576f, 0))
+                .addStroke(tap(w * x / 1189f, h * y / 2576f, 250))
+                .build();
+        dispatchGesture(g, null, null);
+        nextSlot = (slot + 1) % 4;
+        lastPlay = System.currentTimeMillis();
     }
 
     private GestureDescription.StrokeDescription tap(float x, float y, long start) {
