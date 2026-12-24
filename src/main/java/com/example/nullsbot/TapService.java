@@ -27,6 +27,7 @@ public class TapService extends AccessibilityService {
     private final int[] hand = {-1, -1, -1, -1};
     private int nextSlot = 0;
     private boolean leftLane = true;
+    private final int[] readyCount = {0, 0};
 
     private final Runnable loop = new Runnable() {
         @Override
@@ -99,7 +100,8 @@ public class TapService extends AccessibilityService {
                             elixir = readElixir(bmp);
                             for (int i = 0; i < 4; i++) hand[i] = Cards.identify(bmp, i);
                             updateLabel();
-                            if (botOn && inGame && elixir >= 8) {
+                            boolean used = useAbility(bmp);
+                            if (!used && botOn && inGame && elixir >= 8) {
                                 playCard(bmp.getWidth(), bmp.getHeight());
                             }
                             bmp.recycle();
@@ -129,6 +131,42 @@ public class TapService extends AccessibilityService {
         return count;
     }
 
+    // Yetenek düğmesi: iksir damlası pembeyse hazır, griyse değil.
+    private boolean abilityReady(Bitmap b, int side) {
+        int left = side == 0 ? 32 : 978;
+        int pink = 0;
+        int total = 0;
+        for (int x = left; x < left + 54; x += 3) {
+            for (int y = 1975; y < 2035; y += 3) {
+                int c = b.getPixel((int) (x * b.getWidth() / 1189f),
+                        (int) (y * b.getHeight() / 2576f));
+                if (Color.red(c) > 150 && Color.blue(c) > 150
+                        && Color.red(c) - Color.green(c) > 60) pink++;
+                total++;
+            }
+        }
+        return pink * 100 / total >= 25;
+    }
+
+    private boolean useAbility(Bitmap b) {
+        for (int side = 0; side < 2; side++) {
+            boolean ready = botOn && inGame && elixir >= 1 && abilityReady(b, side);
+            readyCount[side] = ready ? readyCount[side] + 1 : 0;
+        }
+        for (int side = 0; side < 2; side++) {
+            if (readyCount[side] < 4) continue;   // kahraman biraz ilerlesin
+            float x = side == 0 ? 123 : 1070;
+            GestureDescription g = new GestureDescription.Builder()
+                    .addStroke(tap(b.getWidth() * x / 1189f,
+                            b.getHeight() * 2065f / 2576f, 0))
+                    .build();
+            dispatchGesture(g, null, null);
+            readyCount[side] = 0;
+            return true;
+        }
+        return false;
+    }
+
     private void playCard(int w, int h) {
         for (int n = 0; n < 4; n++) {
             int slot = (nextSlot + n) % 4;
@@ -137,7 +175,7 @@ public class TapService extends AccessibilityService {
 
             float x = leftLane ? 246 : 941;
             float y = 1300;                       // köprü
-            if (card == 1 || card == 4 || card == 5) {
+            if (card == 1 || card == 4 || card == 5 || card == 8) {
                 x = leftLane ? 400 : 790;         // geriden destek
                 y = 1750;
             } else if (card == 3) {
