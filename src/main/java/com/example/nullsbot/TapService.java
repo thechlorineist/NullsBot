@@ -1,8 +1,10 @@
 package com.example.nullsbot;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.hardware.HardwareBuffer;
 import android.os.Handler;
@@ -20,6 +22,10 @@ public class TapService extends AccessibilityService {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TextView label;
     private boolean inGame = false;
+    private boolean botOn = false;
+    private int elixir = 0;
+    private int card = 0;
+    private boolean leftLane = true;
 
     private final Runnable loop = new Runnable() {
         @Override
@@ -33,24 +39,33 @@ public class TapService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         label = new TextView(this);
-        label.setText("İksir: ?");
         label.setTextSize(18);
         label.setTextColor(Color.WHITE);
-        label.setBackgroundColor(Color.argb(180, 0, 0, 0));
-        label.setPadding(24, 12, 24, 12);
+        label.setPadding(24, 24, 24, 24);
         label.setVisibility(View.GONE);
+        label.setOnClickListener(v -> {
+            botOn = !botOn;
+            updateLabel();
+        });
+        updateLabel();
 
         WindowManager.LayoutParams p = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.START;
         p.y = 300;
         getSystemService(WindowManager.class).addView(label, p);
         handler.post(loop);
+    }
+
+    private void updateLabel() {
+        label.setText((botOn ? "BOT AÇIK" : "BOT KAPALI") + " | İksir: " + elixir);
+        label.setBackgroundColor(botOn
+                ? Color.argb(200, 0, 120, 0)
+                : Color.argb(200, 0, 0, 0));
     }
 
     private void checkApp() {
@@ -59,6 +74,10 @@ public class TapService extends AccessibilityService {
         String app = root.getPackageName().toString();
         if (app.equals(getPackageName())) return;
         inGame = app.equals(GAME);
+        if (!inGame) {
+            botOn = false;
+            updateLabel();
+        }
         label.setVisibility(inGame ? View.VISIBLE : View.GONE);
     }
 
@@ -71,7 +90,11 @@ public class TapService extends AccessibilityService {
                         Bitmap hw = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
                         if (hw != null) {
                             Bitmap bmp = hw.copy(Bitmap.Config.ARGB_8888, false);
-                            label.setText("İksir: " + readElixir(bmp));
+                            elixir = readElixir(bmp);
+                            updateLabel();
+                            if (botOn && inGame && elixir >= 8) {
+                                playCard(bmp.getWidth(), bmp.getHeight());
+                            }
                             bmp.recycle();
                             hw.recycle();
                         }
@@ -97,6 +120,28 @@ public class TapService extends AccessibilityService {
             count = i;
         }
         return count;
+    }
+
+    private void playCard(int w, int h) {
+        float cardX = w * (370f + 223.3f * card) / 1189f;
+        float cardY = h * 2345f / 2576f;
+        float targetX = w * (leftLane ? 246f : 941f) / 1189f;
+        float targetY = h * 1300f / 2576f;
+
+        GestureDescription g = new GestureDescription.Builder()
+                .addStroke(tap(cardX, cardY, 0))
+                .addStroke(tap(targetX, targetY, 250))
+                .build();
+        dispatchGesture(g, null, null);
+
+        card = (card + 1) % 4;
+        leftLane = !leftLane;
+    }
+
+    private GestureDescription.StrokeDescription tap(float x, float y, long start) {
+        Path path = new Path();
+        path.moveTo(x, y);
+        return new GestureDescription.StrokeDescription(path, start, 50);
     }
 
     @Override
