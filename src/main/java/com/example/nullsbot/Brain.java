@@ -426,7 +426,7 @@ class Brain {
         return fast ? sum * FAST : sum;
     }
 
-    static float P10 = 0.35f, P9 = 0.6f, P8 = 0.75f, P5 = 0.9f, P3 = 1f, P1 = 1.15f, FAST = 0.88f, GAP = 0.25f, SPELL = 0.5f, UNSEEN = 0.88f;
+    static float P10 = 0.35f, P9 = 0.6f, P8 = 0.75f, P5 = 0.9f, P3 = 1f, P1 = 1.15f, FAST = 0.88f, GAP = 1, GAPAT = 1.5f, SPELL = 0.5f, UNSEEN = 0.88f;
 
     // ---------------------------------------------------------------- arama
 
@@ -435,7 +435,8 @@ class Brain {
         idle.run(HORIZON);
         float[] after = idle.towers();
         float hurt = Math.max(st.towers[0] - after[0], st.towers[1] - after[1]) + (1 - after[4]);
-        boolean danger = hurt > 0.05f;
+        // Canı azalmış kulenin yıkılması, kayıp küçük görünse de tehlikedir
+        boolean danger = hurt > 0.05f || st.towers[0] > 0 && after[0] <= 0 || st.towers[1] > 0 && after[1] <= 0;
         boolean foes = false, push = false;
         for (Sim.Unit u : base.units) {
             if (u.tower || u.info.building && u.mine) continue;
@@ -479,7 +480,7 @@ class Brain {
             float v = answered(base, a, card, null, -1, replies, st, null) - zero
                     - spend(Math.max(st.elixir, COST[card]), COST[card]) - habits(card, a, st, base, danger);
             // Rakipten çok geride kalacak kadar harcama
-            float gap = enemyElixir - (st.elixir - COST[card]) - 4;
+            float gap = enemyElixir - (st.elixir - COST[card]) - GAPAT;
             if (gap > 0) v -= GAP * gap;
             a.gain = v;
             if (a.wait > 0) {
@@ -533,7 +534,7 @@ class Brain {
                 int second = st.hand[b.slot], sum = COST[first] + COST[second];
                 if (sum > st.elixir + 1 || first == ATES) continue;
                 float cost = spend(Math.max(st.elixir, sum), sum) + habits(first, a, st, base, danger);
-                float gap = enemyElixir - (st.elixir - sum) - 4;
+                float gap = enemyElixir - (st.elixir - sum) - GAPAT;
                 if (gap > 0) cost += GAP * gap;
                 for (int k = 0; k < 2; k++) {
                     // Ya kendi en iyi yerine ya da ilk kartın hemen arkasına
