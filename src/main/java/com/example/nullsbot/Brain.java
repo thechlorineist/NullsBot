@@ -386,6 +386,8 @@ class Brain {
             if (a == null) continue;
             a.gain += -zero - COST[card] * price - keep(card, hand, next, slot);
             if (card == DEV && danger) a.gain -= 2;      // Dev savunma yapmaz, yalnız oyalar
+            // Boş sahaya tek başına sürü: rakibin iksiri varsa tek büyüyle gider
+            if ((card == SURU || card == SURU_EVO) && idle.myTowerDamage < 0.5f && enemyElixir >= 4) a.gain -= 2.5f;
             if (wait > 0) {
                 a.gain -= 0.25f * wait;
                 if (later == null || a.gain > later.gain) later = a;
