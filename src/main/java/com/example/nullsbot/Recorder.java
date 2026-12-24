@@ -1,8 +1,10 @@
 package com.example.nullsbot;
 
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Environment;
@@ -43,6 +45,7 @@ class Recorder {
         lastFrame = 0;
         String name = "mac-" + System.currentTimeMillis() / 1000 + ".zip";
         io.post(() -> {
+            prune();
             try {
                 ContentValues v = new ContentValues();
                 v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -58,6 +61,22 @@ class Recorder {
                 zip = null;
             }
         });
+    }
+
+    /** Yer kaplamasın: yeni kayıttan önce en fazla 4 eski kayıt bırakılır (toplam 5). */
+    private void prune() {
+        try (Cursor c = context.getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                new String[]{MediaStore.MediaColumns._ID},
+                MediaStore.MediaColumns.DISPLAY_NAME + " LIKE 'mac-%.zip'", null,
+                MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
+            for (int i = 0; c != null && c.moveToNext(); i++) {
+                if (i < 4) continue;
+                context.getContentResolver().delete(ContentUris.withAppendedId(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0)), null, null);
+            }
+        } catch (RuntimeException ignored) {
+            // Silinemeyen eski kayıt botu durdurmasın
+        }
     }
 
     void log(String line) {

@@ -14,11 +14,16 @@ class Vision {
 
     /** Bir rakip birliğin seviye rozeti (birlik bunun yaklaşık 90 birim altındadır). */
     static class Unit {
-        final float x, y;
+        final float x, y;        // birliğin ortası, rozetin yüksekliği
+        float hp = 1;            // can çubuğunun dolu kısmı
+        float badge;             // rozetin x konumu (tanıma kesiti buna göre alınır)
+        String label;            // tanınan birlik
+        float score;
 
         Unit(float x, float y) {
             this.x = x;
             this.y = y;
+            badge = x;
         }
     }
 
@@ -26,7 +31,11 @@ class Vision {
     private int w, h;
 
     int elixir;
-    float leftHp, rightHp;               // rakip kulelerin canı, 0..1 (0 = yıkık)
+    /** Kulelerin canı 0..1 (0 = yıkık): bizim sol, bizim sağ, rakip sol, rakip sağ. */
+    final float[] towers = {1, 1, 1, 1};
+    private final float[][] history = {{1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}};
+    private int tick = 0;
+    boolean doubleElixir;
     final boolean[] ability = {false, false};
     List<Unit> enemies = new ArrayList<>();
     List<Unit> own = new ArrayList<>();  // yalnızca can çubuğu görünen birliklerimiz
@@ -37,8 +46,17 @@ class Vision {
         if (px.length != w * h) px = new int[w * h];
         b.getPixels(px, 0, w, 0, 0, w, h);
         elixir = readElixir();
-        leftHp = readTower(148);
-        rightHp = readTower(849);
+        float[] now = {readTower(148, 1607, true), readTower(849, 1607, true),
+                readTower(148, 482, false), readTower(849, 482, false)};
+        // Vurulma parlaması tek karede yanıltır: son 5 okumanın ortancası alınır
+        for (int i = 0; i < 4; i++) {
+            history[i][tick % 5] = now[i];
+            float[] sorted = history[i].clone();
+            java.util.Arrays.sort(sorted);
+            towers[i] = sorted[2];
+        }
+        tick++;
+        doubleElixir = readDouble();
         ability[0] = readAbility(32);
         ability[1] = readAbility(978);
         enemies = findEnemies();
@@ -49,6 +67,52 @@ class Vision {
         int ix = Math.min(w - 1, (int) (x * w / W));
         int iy = Math.min(h - 1, (int) (y * h / H));
         return px[iy * w + ix];
+    }
+
+    /** Tanıma ağı için birliğin 80x80 kesiti (0..255, RGB sırayla düz dizi). */
+    void crop(Unit u, float[] out) {
+        final float s = 220f / 80;
+        int n = 80 * 80;
+        for (int j = 0; j < 80; j++) {
+            for (int i = 0; i < 80; i++) {
+                float cx = u.badge - 95 + (i + 0.5f) * s, cy = u.y - 5 + (j + 0.5f) * s;
+                int rr = 0, gg = 0, bb = 0, k = 0;
+                for (int q = 0; q < 3; q++) {
+                    for (int p = 0; p < 3; p++) {
+                        float x = cx + (p - 1) * s / 3, y = cy + (q - 1) * s / 3;
+                        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+                        int c = at(x, y);
+                        rr += r(c);
+                        gg += g(c);
+                        bb += b(c);
+                        k++;
+                    }
+                }
+                int o = j * 80 + i;
+                out[o] = k == 0 ? 0 : rr / (float) k;
+                out[n + o] = k == 0 ? 0 : gg / (float) k;
+                out[2 * n + o] = k == 0 ? 0 : bb / (float) k;
+            }
+        }
+    }
+
+    /** Verilen dikdörtgenin 28x28 gri özeti (kart tanıma için). */
+    float[] gray(float cx, float half, float y0, float y1) {
+        float[] o = new float[784];
+        for (int j = 0; j < 28; j++) {
+            for (int i = 0; i < 28; i++) {
+                float sum = 0;
+                for (int q = 0; q < 3; q++) {
+                    for (int p = 0; p < 3; p++) {
+                        int c = at(cx - half + 2 * half * (i + (p + 0.5f) / 3) / 28,
+                                y0 + (y1 - y0) * (j + (q + 0.5f) / 3) / 28);
+                        sum += 0.299f * r(c) + 0.587f * g(c) + 0.114f * b(c);
+                    }
+                }
+                o[j * 28 + i] = sum / 9;
+            }
+        }
+        return o;
     }
 
     private static int r(int c) { return c >> 16 & 255; }
@@ -81,22 +145,66 @@ class Vision {
         return n * 100 / total >= 25;
     }
 
+    void newMatch() {
+        for (float[] h : history) java.util.Arrays.fill(h, 1);
+        java.util.Arrays.fill(towers, 1);
+        tick = 0;
+    }
+
     /** Sarı taç varsa kule ayaktadır; can, çubuğun dolu kısmından okunur. */
-    private float readTower(int left) {
+    private float readTower(int left, int mid, boolean own) {
         int yellow = 0;
         for (int x = left; x < left + 45; x += STEP) {
-            for (int y = 458; y < 503; y += STEP) {
+            for (int y = mid - 24; y < mid + 21; y += STEP) {
                 int c = at(x, y);
                 if (r(c) > 220 && g(c) > 160 && b(c) < 90) yellow++;
             }
         }
         if (yellow < 25) return 0;
-        int full = 0;
+        int full = 0, flash = 0;
+        // Kendi kulemizin sayısı çubuğun altına taştığı için üst kenarı okunur
+        int row = own ? mid - 7 : mid;
         for (int i = 0; i < 145; i++) {
-            int c = at(left + 47 + i, 482);
-            if (r(c) > 180 && g(c) < 110 && b(c) > 70) full++;
+            int c = at(left + 47 + i, row);
+            if (own ? b(c) > 200 && g(c) > 130 && r(c) < 160 : r(c) > 180 && g(c) < 110 && b(c) > 70) full = i + 1;
+            if (r(c) > 225 && g(c) > 215 && b(c) > 215) flash++;
         }
-        return Math.max(0.01f, full / 145f);
+        if (full < 8 && flash > 8) return Math.max(0.05f, flash / 145f);
+        return Math.max(0.02f, full / 145f);
+    }
+
+    /** Sağ üstteki pembe "x2" damlası. */
+    private boolean readDouble() {
+        int n = 0, total = 0;
+        for (int x = 1125; x < 1185; x += 6) {
+            for (int y = 310; y < 390; y += 6) {
+                if (pink(at(x, y))) n++;
+                total++;
+            }
+        }
+        return n * 100 / total > 35;
+    }
+
+    /** Rozetin sağındaki çubuğun dolu oranı; çubuk yoksa -1. */
+    private float barFill(float bx, float y) {
+        int bright = 0, dark = 0;
+        for (int i = 0; i < 100; i++) {
+            int c = at(bx + 21 + i, y);
+            if (r(c) > 190 && g(c) < 90 && b(c) > 60 && b(c) < 150 || r(c) > 225 && g(c) > 215 && b(c) > 215) bright++;
+            else if (r(c) > 55 && r(c) < 135 && g(c) < 45 && b(c) > 25 && b(c) < 95) dark++;
+            else if (i > 4 && bright + dark < i - 6) break;
+        }
+        return bright + dark < 18 ? -1 : bright / (float) (bright + dark);
+    }
+
+    /** Rozet konumundan birlik üretir. */
+    private Unit unit(float bx, float y) {
+        float fill = barFill(bx, y);
+        // Çubuk varken rozet solda kalır, birliğin ortası yaklaşık 42 birim sağdadır
+        Unit u = new Unit(fill < 0 ? bx : bx + 42, y);
+        u.badge = bx;
+        u.hp = fill < 0 ? 1 : Math.max(0.05f, fill);
+        return u;
     }
 
     private static boolean badge(int c) {
@@ -131,7 +239,19 @@ class Vision {
                     for (Unit u : found) {
                         if (Math.abs(u.y - y) < 20 && Math.abs(u.x - ux) < 50) known = true;
                     }
-                    if (!known) found.add(new Unit(ux, y));
+                    if (!known) {
+                        int dark = 0;
+                        for (int k = 0; k < 90; k++) {
+                            int d = at(x + k, y);
+                            if (r(d) < 90 && g(d) > 55 && g(d) < 105 && b(d) > 90 && b(d) < 150) dark++;
+                            else if (k > 6) break;
+                        }
+                        float length = run * STEP;
+                        // Kısa çubuk da olsa birlik, çubuğun tam boyunun ortasındadır
+                        Unit u = new Unit(x - length + (length + dark) / 2f, y);
+                        u.hp = Math.max(0.05f, length / (length + dark));
+                        found.add(u);
+                    }
                 }
                 run = 0;
             }
@@ -194,7 +314,7 @@ class Vision {
             if (!crowd) {
                 // Gerçek rozetlerde beyaz en az %11, yanlış adaylarda en çok %5 ölçüldü
                 if (white * 100 / total < 8 || red * 100 / total < 32) continue;
-                found.add(new Unit(left + 17, up + 17));
+                found.add(unit(left + 17, up + 17));
                 continue;
             }
             int whiteAll = 0;

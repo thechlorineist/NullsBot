@@ -2,6 +2,7 @@ package com.example.nullsbot;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Path;
@@ -18,40 +19,76 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.TextView;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 public class TapService extends AccessibilityService {
     private static final String GAME = "nullsroyale.rel.free";
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private TextView label;
-    private boolean inGame = false;
-    private boolean botOn = false;
+    private SharedPreferences prefs;
+    private volatile boolean inGame = false;
+    private volatile boolean botOn = false;
+    private volatile boolean recording = true;
+    private volatile boolean busy = false;
+    private long busySince = 0;
+
+    // Aşağıdakiler yalnızca worker iş parçacığında kullanılır
     private final int[] hand = {-1, -1, -1, -1};
     private final Vision vision = new Vision();
     private final Brain brain = new Brain();
+    private Cards cards;
+    private UnitNet net;
     private Recorder recorder;
+    private String problem = "";
     private String lastMove = "-";
+    private boolean inMatch = false;
+    private int emptyTicks = 0;
 
     private final Runnable loop = new Runnable() {
         @Override
         public void run() {
             checkApp();
-            if (inGame) readScreen();
-            handler.postDelayed(this, 500);
+            // Yanıtı hiç gelmeyen bir görüntü isteği botu kilitlemesin
+            if (inGame && (!busy || SystemClock.uptimeMillis() - busySince > 4000)) readScreen();
+            handler.postDelayed(this, 450);
         }
     };
 
     @Override
     protected void onServiceConnected() {
+        prefs = getSharedPreferences("ayar", MODE_PRIVATE);
+        recording = prefs.getBoolean("kayit", true);
         recorder = new Recorder(this);
+        worker.execute(() -> {
+            try {
+                cards = new Cards(getAssets().open("cards.bin"));
+                net = new UnitNet(getAssets().open("units.onnx"), getAssets().open("units.txt"));
+            } catch (Throwable e) {
+                // Tanıma çalışmasa da bot konumlara bakarak oynayabilir
+                problem = " (tanıma yok)";
+            }
+        });
+
         label = new TextView(this);
         label.setTextSize(10);
         label.setTextColor(Color.WHITE);
         label.setPadding(12, 6, 6, 6);
         label.setVisibility(View.GONE);
         label.setOnClickListener(v -> {
-            setBot(!botOn);
-            updateLabel();
+            botOn = !botOn;
+            worker.execute(this::endMatch);
+            show("");
         });
-        updateLabel();
+        label.setOnLongClickListener(v -> {
+            recording = !recording;
+            prefs.edit().putBoolean("kayit", recording).apply();
+            if (!recording) worker.execute(() -> recorder.stop());
+            show("");
+            return true;
+        });
+        show("");
 
         WindowManager.LayoutParams p = new WindowManager.LayoutParams(
                 // Kral kulesinin arkasını kapatmasın diye dar tutulur
@@ -66,25 +103,10 @@ public class TapService extends AccessibilityService {
         handler.post(loop);
     }
 
-    private void setBot(boolean on) {
-        if (on == botOn) return;
-        botOn = on;
-        brain.reset();
-        lastMove = "-";
-        if (on) recorder.start();
-        else recorder.stop();
-    }
-
-    private void updateLabel() {
-        StringBuilder text = new StringBuilder(botOn ? "BOT AÇIK" : "BOT KAPALI");
-        text.append(" | İksir ").append(vision.elixir).append('\n');
-        for (int card : hand) {
-            text.append(card < 0 ? "?" : Cards.NAMES[card]).append(' ');
-        }
-        text.append("\nRakip ").append(vision.enemies.size())
-                .append(" | iksiri ~").append(brain.enemyElixir())
-                .append("\n").append(lastMove);
-        label.setText(text.toString());
+    /** Ana iş parçacığında çağrılır. */
+    private void show(String details) {
+        label.setText((botOn ? "BOT AÇIK" : "BOT KAPALI") + (recording ? " | kayıt açık" : " | kayıt kapalı")
+                + (details.isEmpty() ? "" : "\n" + details));
         label.setBackgroundColor(botOn
                 ? Color.argb(200, 0, 120, 0)
                 : Color.argb(200, 0, 0, 0));
@@ -96,75 +118,139 @@ public class TapService extends AccessibilityService {
         String app = root.getPackageName().toString();
         if (app.equals(getPackageName())) return;
         inGame = app.equals(GAME);
-        if (!inGame) {
-            setBot(false);
-            updateLabel();
+        if (!inGame && botOn) {
+            botOn = false;
+            worker.execute(this::endMatch);
+            show("");
         }
         label.setVisibility(inGame ? View.VISIBLE : View.GONE);
     }
 
     private void readScreen() {
-        takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(),
-                new TakeScreenshotCallback() {
-                    @Override
-                    public void onSuccess(ScreenshotResult result) {
-                        HardwareBuffer buffer = result.getHardwareBuffer();
-                        Bitmap hw = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
-                        if (hw != null) {
-                            Bitmap bmp = hw.copy(Bitmap.Config.ARGB_8888, false);
-                            vision.read(bmp);
-                            for (int i = 0; i < 4; i++) hand[i] = Cards.identify(bmp, i);
-                            if (botOn && inGame) {
-                                recorder.frame(bmp, SystemClock.uptimeMillis());
-                                act(bmp.getWidth(), bmp.getHeight());
-                            }
-                            updateLabel();
-                            bmp.recycle();
-                            hw.recycle();
-                        }
-                        buffer.close();
+        busy = true;
+        busySince = SystemClock.uptimeMillis();
+        takeScreenshot(Display.DEFAULT_DISPLAY, worker, new TakeScreenshotCallback() {
+            @Override
+            public void onSuccess(ScreenshotResult result) {
+                try {
+                    HardwareBuffer buffer = result.getHardwareBuffer();
+                    Bitmap hw = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
+                    if (hw != null) {
+                        Bitmap bmp = hw.copy(Bitmap.Config.ARGB_8888, false);
+                        hw.recycle();
+                        look(bmp);
+                        bmp.recycle();
                     }
+                    buffer.close();
+                } catch (RuntimeException e) {
+                    problem = " (hata: " + e.getClass().getSimpleName() + ")";
+                } finally {
+                    busy = false;
+                }
+            }
 
-                    @Override
-                    public void onFailure(int errorCode) {
-                        // Çok sık görüntü istendiyse sorun değil, sonraki turda alınır
-                        if (errorCode != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-                            label.setText("Hata: " + errorCode);
-                        }
-                    }
-                });
+            @Override
+            public void onFailure(int errorCode) {
+                busy = false;     // sonraki turda yeniden denenir
+            }
+        });
     }
 
-    private void act(int w, int h) {
+    private void look(Bitmap bmp) {
         long now = SystemClock.uptimeMillis();
-        Brain.Action a = brain.decide(now, vision.elixir, hand, vision.enemies, vision.own,
-                vision.leftHp, vision.rightHp, vision.ability);
-        StringBuilder line = new StringBuilder().append(now)
-                .append(" iksir=").append(vision.elixir).append(" el=");
-        for (int c : hand) line.append(c).append(',');
-        line.append(" kule=").append(vision.leftHp).append('/').append(vision.rightHp)
-                .append(" rakipIksir=").append(brain.enemyElixir()).append(" rakip=");
-        for (Vision.Unit u : vision.enemies) line.append((int) u.x).append(':').append((int) u.y).append(' ');
-        line.append("biz=");
-        for (Vision.Unit u : vision.own) line.append((int) u.x).append(':').append((int) u.y).append(' ');
-        if (a != null) {
-            line.append("HAMLE ").append(a.why).append(' ')
-                    .append(a.slot < 0 ? "yetenek" + a.ability : Cards.NAMES[hand[a.slot]])
-                    .append(' ').append((int) a.x).append(':').append((int) a.y);
+        vision.read(bmp);
+        int known = 0;
+        for (int i = 0; i < 4; i++) {
+            hand[i] = cards == null ? -1 : cards.hand(vision, i);
+            if (hand[i] >= 0) known++;
         }
-        recorder.log(line.toString());
+        // Maç başı ve sonu: elde kart görünüyorsa maçtayız
+        if (known >= 2) {
+            emptyTicks = 0;
+            if (!inMatch && botOn) {
+                inMatch = true;
+                brain.reset();
+                vision.newMatch();
+                if (recording) recorder.start();
+            }
+        } else if (inMatch && ++emptyTicks > 12) {
+            endMatch();
+        }
+        if (botOn && inMatch) {
+            int next = cards.next(vision);
+            if (net != null) {
+                try {
+                    net.label(vision);
+                } catch (Exception e) {
+                    problem = " (tanıma hatası)";
+                }
+            }
+            if (recording) recorder.frame(bmp, now);
+            act(now, next, bmp.getWidth(), bmp.getHeight());
+        }
+
+        StringBuilder text = new StringBuilder("İksir ").append(vision.elixir)
+                .append(" | rakip ~").append(brain.enemyElixir()).append(problem).append('\n');
+        int shown = 0;
+        for (Brain.Track t : brain.tracks) {
+            if (!t.sure() || shown++ >= 3) continue;
+            text.append(t.label()).append(' ');
+        }
+        if (shown == 0) text.append('-');
+        text.append('\n').append(brain.plan.startsWith("bekle") || brain.plan.startsWith("iksir")
+                ? brain.plan : lastMove);
+        String s = text.toString();
+        handler.post(() -> show(s));
+    }
+
+    private void endMatch() {
+        inMatch = false;
+        emptyTicks = 0;
+        brain.reset();
+        lastMove = "-";
+        if (recorder != null) recorder.stop();
+    }
+
+    private void act(long now, int next, int w, int h) {
+        Brain.Action a = brain.decide(now, vision.elixir, hand, next, vision.enemies, vision.own,
+                vision.towers, vision.ability, vision.doubleElixir);
+        log(now, next, a);
         if (a == null) return;
         float sx = w / Vision.W, sy = h / Vision.H;
         GestureDescription.Builder g = new GestureDescription.Builder();
         if (a.slot < 0) {
             g.addStroke(tap((a.ability == 0 ? 123 : 1070) * sx, 2065 * sy, 0));
-            lastMove = a.why + (a.ability == 0 ? " BuzB" : " Fıçı");
+            lastMove = a.why;
         } else {
             g.addStroke(tap((370f + 223.3f * a.slot) * sx, 2345 * sy, 0));
-            g.addStroke(tap(a.x * sx, a.y * sy, 250));
+            g.addStroke(tap(a.x * sx, a.y * sy, 130));
             lastMove = a.why + " " + Cards.NAMES[hand[a.slot]];
         }
         dispatchGesture(g.build(), null, null);
+    }
+
+    private void log(long now, int next, Brain.Action a) {
+        if (!recording) return;
+        StringBuilder line = new StringBuilder().append(now).append(" iksir=").append(vision.elixir)
+                .append(vision.doubleElixir ? "x2" : "").append(" el=");
+        for (int c : hand) line.append(c).append(',');
+        line.append(" sira=").append(next).append(" kule=");
+        for (float t : vision.towers) line.append(Math.round(t * 100)).append('/');
+        line.append(" rakipIksir=").append(brain.enemyElixir()).append(" rakip=");
+        for (Vision.Unit u : vision.enemies) {
+            line.append((int) u.badge).append(':').append((int) u.y).append(':').append(Math.round(u.hp * 100))
+                    .append(':').append(u.label).append(':').append(Math.round(u.score * 100)).append(' ');
+        }
+        line.append("biz=");
+        for (Vision.Unit u : vision.own) line.append((int) u.x).append(':').append((int) u.y).append(' ');
+        line.append("plan=").append(brain.plan);
+        if (a != null) {
+            line.append(" HAMLE ").append(a.why).append(' ')
+                    .append(a.slot < 0 ? "yetenek" + a.ability : Cards.NAMES[hand[a.slot]])
+                    .append(' ').append((int) a.x).append(':').append((int) a.y)
+                    .append(" kazanc=").append(a.gain);
+        }
+        recorder.log(line.toString());
     }
 
     private GestureDescription.StrokeDescription tap(float x, float y, long start) {
@@ -183,6 +269,7 @@ public class TapService extends AccessibilityService {
     public void onDestroy() {
         handler.removeCallbacksAndMessages(null);
         if (recorder != null) recorder.close();
+        worker.shutdown();
         if (label != null) getSystemService(WindowManager.class).removeView(label);
         super.onDestroy();
     }
