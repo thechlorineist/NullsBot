@@ -10,7 +10,7 @@ class Vision {
     static final float W = 1189f;
     static final float H = 2576f;
     private static final int STEP = 3;
-    private static final int LEFT = 30, RIGHT = 1160, TOP = 170, BOTTOM = 1800;
+    private static final int LEFT = 0, RIGHT = 1150, TOP = 170, BOTTOM = 1800;
 
     /** Bir rakip birliğin seviye rozeti (birlik bunun yaklaşık 90 birim altındadır). */
     static class Unit {
@@ -35,6 +35,11 @@ class Vision {
     final float[] towers = {1, 1, 1, 1};
     private final float[][] history = {{1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}};
     private int tick = 0;
+    /** Kral kulelerinin canı (bizim, rakip) ve uyanık olup olmadıkları. Uyuyan kralın çubuğu görünmez. */
+    final float[] kings = {1, 1};
+    final boolean[] awake = {false, false};
+    private final int[] barSeen = {0, 0};
+    private final float[][] kingHistory = {{1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}};
     boolean doubleElixir;
     final boolean[] ability = {false, false};
     List<Unit> enemies = new ArrayList<>();
@@ -46,8 +51,9 @@ class Vision {
         if (px.length != w * h) px = new int[w * h];
         b.getPixels(px, 0, w, 0, 0, w, h);
         elixir = readElixir();
-        float[] now = {readTower(148, 1607, true), readTower(849, 1607, true),
-                readTower(148, 482, false), readTower(849, 482, false)};
+        locateTowers();
+        float[] now = {readTower(148, ownBar, true), readTower(849, ownBar, true),
+                readTower(148, enemyBar, false), readTower(849, enemyBar, false)};
         // Vurulma parlaması tek karede yanıltır: son 5 okumanın ortancası alınır
         for (int i = 0; i < 4; i++) {
             history[i][tick % 5] = now[i];
@@ -56,11 +62,19 @@ class Vision {
             towers[i] = sorted[2];
         }
         tick++;
+        readKing(0, 1880, 1990);
+        readKing(1, 150, 300);
         doubleElixir = readDouble();
         ability[0] = readAbility(32);
         ability[1] = readAbility(978);
-        enemies = findEnemies();
-        own = findOwn();
+        enemies = findBadges(false);
+        own = findBadges(true);
+        // Rozeti örtülmüş ama çubuğu görünen birliklerimiz
+        for (Unit bar : findOwn()) {
+            boolean known = false;
+            for (Unit u : own) known |= Math.abs(u.x - bar.x) < 60 && Math.abs(u.y - bar.y) < 30;
+            if (!known) own.add(bar);
+        }
     }
 
     private int at(float x, float y) {
@@ -145,7 +159,79 @@ class Vision {
         return n * 100 / total >= 25;
     }
 
+    // Can çubuğunun yüksekliği kule görünümüne göre değişir; maç başında aranır
+    int enemyBar = 482, ownBar = 1607;
+    private boolean enemyFound = false, ownFound = false;
+
+    private void locateTowers() {
+        if (!enemyFound) {
+            int y = findBar(370, 520, false);
+            if (y > 0) {
+                enemyBar = y;
+                enemyFound = true;
+            }
+        }
+        if (!ownFound) {
+            int y = findBar(1540, 1660, true);
+            if (y > 0) {
+                ownBar = y;
+                ownFound = true;
+            }
+        }
+    }
+
+    /** İki kulede aynı yükseklikte dolu çubuk arar. */
+    private int findBar(int from, int to, boolean own) {
+        int sum = 0, n = 0;
+        for (int y = from; y < to; y++) {
+            boolean ok = true;
+            for (int left = 148; left < 900 && ok; left += 701) {
+                int fill = 0;
+                for (int i = 6; i < 140; i += 2) if (barColor(at(left + 47 + i, y), own)) fill++;
+                ok = fill >= 60;
+            }
+            if (ok) {
+                sum += y;
+                n++;
+            }
+        }
+        // Kendi çubuğumuzda sayı alt kenarı örter: yalnız üst satırlar tutar
+        return n < 3 ? -1 : own ? sum / n + 7 : sum / n;
+    }
+
+    private static boolean barColor(int c, boolean own) {
+        return own ? b(c) > 200 && g(c) > 130 && r(c) < 160 : r(c) > 180 && g(c) < 110 && b(c) > 70;
+    }
+
+    /** Kral çubuğu iki kez üst üste görülünce kral uyanmış demektir; bir daha uyumaz. */
+    private void readKing(int who, int from, int to) {
+        int most = 0, rows = 0;
+        for (int y = from; y < to; y += 2) {
+            int n = 0;
+            for (int x = 500; x < 740; x += 2) if (barColor(at(x, y), who == 0)) n++;
+            if (n >= (awake[who] ? 6 : 24)) rows++;
+            most = Math.max(most, n);
+        }
+        if (rows < 2) {
+            barSeen[who] = 0;
+            return;
+        }
+        if (++barSeen[who] < 2) return;
+        awake[who] = true;
+        kingHistory[who][tick % 5] = Math.min(1, Math.max(0.03f, most / 93f));
+        float[] sorted = kingHistory[who].clone();
+        java.util.Arrays.sort(sorted);
+        kings[who] = sorted[2];
+    }
+
     void newMatch() {
+        java.util.Arrays.fill(kings, 1);
+        java.util.Arrays.fill(awake, false);
+        java.util.Arrays.fill(barSeen, 0);
+        for (float[] h : kingHistory) java.util.Arrays.fill(h, 1);
+        enemyBar = 482;
+        ownBar = 1607;
+        enemyFound = ownFound = false;
         for (float[] h : history) java.util.Arrays.fill(h, 1);
         java.util.Arrays.fill(towers, 1);
         tick = 0;
@@ -166,7 +252,7 @@ class Vision {
         int row = own ? mid - 7 : mid;
         for (int i = 0; i < 145; i++) {
             int c = at(left + 47 + i, row);
-            if (own ? b(c) > 200 && g(c) > 130 && r(c) < 160 : r(c) > 180 && g(c) < 110 && b(c) > 70) full = i + 1;
+            if (barColor(c, own)) full = i + 1;
             if (r(c) > 225 && g(c) > 215 && b(c) > 215) flash++;
         }
         if (full < 8 && flash > 8) return Math.max(0.05f, flash / 145f);
@@ -207,14 +293,15 @@ class Vision {
         return u;
     }
 
-    private static boolean badge(int c) {
-        int r = r(c), g = g(c), b = b(c);
-        return r > 75 && g < 70 && b > 15 && b < 110 && r - g > 50 && r - b > 35 && b > g - 5;
+    /** Rozetteki rakam beyaz ya da (en üst seviye kartlarda) sarıdır. */
+    private static boolean digit(int c) {
+        return r(c) > 215 && g(c) > 205 && b(c) > 205 || r(c) > 225 && g(c) > 165 && b(c) < 130;
     }
 
-    private static boolean ignored(int x, int y) {
+    private boolean ignored(int x, int y) {
         if (x > 1070 && y > 860 && y < 1400) return true;             // taç sayacı
-        if (y > 440 && y < 510 && ((x > 140 && x < 350) || (x > 840 && x < 1050))) return true;
+        boolean tower = x > 140 && x < 350 && towers[2] > 0 || x > 840 && x < 1050 && towers[3] > 0;
+        if (tower && (enemyFound ? Math.abs(y - enemyBar) < 27 : y > 365 && y < 515)) return true;
         if (x > 970 && y < 275) return true;                          // süre kutusu
         return y < 360 && x < 460;                                    // kendi yazımız, rakip adı
     }
@@ -223,7 +310,7 @@ class Vision {
     private List<Unit> findOwn() {
         List<Unit> found = new ArrayList<>();
         for (int y = 300; y < 1800; y += STEP) {
-            if (y > 1585 && y < 1630) continue;
+            if (Math.abs(y - ownBar) < 24) continue;
             int run = 0;
             for (int x = LEFT; x <= RIGHT; x += STEP) {
                 int c = at(x, y);
@@ -259,76 +346,100 @@ class Vision {
         return found;
     }
 
-    /** Kırmızı zeminli, içinde beyaz rakam olan kare rozetleri arar. */
-    private List<Unit> findEnemies() {
-        int cols = (RIGHT - LEFT) / STEP, rows = (BOTTOM - TOP) / STEP;
-        boolean[] mask = new boolean[cols * rows];
+    /**
+     * Seviye rozetlerini yapısından bulur: altta düz renkli şerit (rakip kırmızı, biz mavi),
+     * üstünde beyaz ya da sarı rakamlar. Üst üste binen ve parlayan birliklerde de çalışır.
+     */
+    private List<Unit> findBadges(boolean own) {
+        final int cols = (RIGHT - LEFT) / STEP + 14, rows = (BOTTOM - TOP) / STEP + 14;
+        int[] base = new int[(cols + 1) * (rows + 1)], text = new int[(cols + 1) * (rows + 1)];
         for (int j = 0; j < rows; j++) {
+            int sumBase = 0, sumText = 0;
             for (int i = 0; i < cols; i++) {
                 int x = LEFT + i * STEP, y = TOP + j * STEP;
-                mask[j * cols + i] = !ignored(x, y) && badge(at(x, y));
+                if (!ignored(x, y) && !(own && y > ownBar - 30 && y < ownBar + 30
+                        && (x > 140 && x < 350 || x > 840 && x < 1050))) {
+                    int c = at(x, y);
+                    if (own ? blue(c) : red(c)) sumBase++;
+                    else if (digit(c)) sumText++;
+                }
+                int k = (j + 1) * (cols + 1) + i + 1;
+                base[k] = base[k - cols - 1] + sumBase;
+                text[k] = text[k - cols - 1] + sumText;
             }
         }
+        // 1. aşama: gevşek yapı kontrolü. 2. aşama: küçük ağ "gerçek rozet mi?" diye bakar
+        List<float[]> hits = new ArrayList<>();
+        for (int j = 1; j + 13 < rows; j++) {
+            for (int i = 0; i + 13 < cols; i++) {
+                int strip = box(base, cols, i, j + 9, 11, 3);
+                if (strip < 13) continue;
+                int inside = box(text, cols, i + 1, j + 1, 9, 8);
+                if (inside < 11 || inside > 58) continue;
+                float x = LEFT + i * STEP + 16, y = TOP + j * STEP + 16;
+                float score = judge.score(patch(x, y, own));
+                if (score > 0) hits.add(new float[]{score, x, y});
+                if (dump != null) dump.add(new float[]{own ? 1 : 0, x, y, score});
+            }
+        }
+        hits.sort((a, b) -> Float.compare(b[0], a[0]));
         List<Unit> found = new ArrayList<>();
-        int[] stack = new int[cols * rows];
-        for (int start = 0; start < mask.length; start++) {
-            if (!mask[start]) continue;
-            int size = 0, top = 0;
-            int x0 = cols, x1 = 0, y0 = rows, y1 = 0;
-            mask[start] = false;
-            stack[top++] = start;
-            while (top > 0) {
-                int p = stack[--top];
-                int i = p % cols, j = p / cols;
-                size++;
-                x0 = Math.min(x0, i);
-                x1 = Math.max(x1, i);
-                y0 = Math.min(y0, j);
-                y1 = Math.max(y1, j);
-                for (int dj = -1; dj <= 1; dj++) {
-                    for (int di = -1; di <= 1; di++) {
-                        int ni = i + di, nj = j + dj;
-                        if (ni < 0 || nj < 0 || ni >= cols || nj >= rows) continue;
-                        int q = nj * cols + ni;
-                        if (mask[q]) {
-                            mask[q] = false;
-                            stack[top++] = q;
-                        }
-                    }
-                }
-            }
-            int bw = (x1 - x0 + 1) * STEP, bh = (y1 - y0 + 1) * STEP;
-            if (size < 25 || bh < 24 || bh > 200 || bw < 24 || bw > 300) continue;
-            // Rozet solda, can çubuğu sağdadır: beyaz rakamı soldaki karede ara
-            int left = LEFT + x0 * STEP, up = TOP + y0 * STEP;
-            int white = 0, red = 0, total = 0;
-            for (int x = left; x < left + 36; x += STEP) {
-                for (int y = up; y < up + 36; y += STEP) {
-                    int c = at(x, y);
-                    if (r(c) > 215 && g(c) > 205 && b(c) > 205) white++;
-                    if (badge(c)) red++;
-                    total++;
-                }
-            }
-            boolean crowd = bh > 54 || bw > 125;      // üst üste binmiş rozetler
-            if (!crowd) {
-                // Gerçek rozetlerde beyaz en az %11, yanlış adaylarda en çok %5 ölçüldü
-                if (white * 100 / total < 8 || red * 100 / total < 32) continue;
-                found.add(unit(left + 17, up + 17));
-                continue;
-            }
-            int whiteAll = 0;
-            for (int x = left; x < left + bw; x += STEP) {
-                for (int y = up; y < up + bh; y += STEP) {
-                    int c = at(x, y);
-                    if (r(c) > 215 && g(c) > 205 && b(c) > 205) whiteAll++;
-                }
-            }
-            int n = Math.min(6, whiteAll / 30);
-            for (int k = 0; k < n; k++) {
-                found.add(new Unit(left + bw * (k + 0.5f) / n, up + bh / 2f));
-            }
+        for (float[] h : hits) {
+            boolean near = false;
+            for (Unit u : found) near |= Math.abs(u.badge - h[1]) < 24 && Math.abs(u.y - h[2]) < 22;
+            if (near) continue;
+            found.add(own ? ownUnit(h[1], h[2]) : unit(h[1], h[2]));
+            if (found.size() >= 24) break;
         }
         return found;
+    }
+
+    List<float[]> dump;                  // yalnız geliştirme testleri için
+    BadgeNet judge = new BadgeNet();
+    private final float[] patch = new float[588];
+
+    /** 14x14 rozet yaması; kendi rozetlerimizde kırmızı ve mavi yer değiştirir. */
+    float[] patch(float x, float y, boolean own) {
+        for (int j = 0; j < 14; j++) {
+            for (int i = 0; i < 14; i++) {
+                float px = x + (i - 6.5f) * STEP, py = y + (j - 6.5f) * STEP;
+                int c = px < 0 || px >= W ? 0 : at(px, py), k = (j * 14 + i) * 3;
+                patch[k] = (own ? b(c) : r(c)) / 128f - 1;
+                patch[k + 1] = g(c) / 128f - 1;
+                patch[k + 2] = (own ? r(c) : b(c)) / 128f - 1;
+            }
+        }
+        return patch;
+    }
+
+    private static int box(int[] sum, int cols, int i, int j, int w, int h) {
+        int a = j * (cols + 1) + i, b = (j + h) * (cols + 1) + i;
+        return sum[b + w] - sum[b] - sum[a + w] + sum[a];
+    }
+
+    private static boolean red(int c) {
+        int r = r(c), g = g(c), b = b(c);
+        return r > 68 && g < 75 && b < 125 && r - g > 45 && r - b > 28;
+    }
+
+    private static boolean blue(int c) {
+        int r = r(c), g = g(c), b = b(c);
+        return b > 85 && r < 95 && g < 165 && b - r > 50 && b - g > 24;
+    }
+
+    /** Kendi rozetimiz; çubuk varsa canı da okunur. */
+    private Unit ownUnit(float bx, float y) {
+        int bright = 0, dark = 0;
+        for (int i = 0; i < 100; i++) {
+            int d = at(bx + 21 + i, y);
+            if (Math.abs(r(d) - 112) < 20 && Math.abs(g(d) - 209) < 16 && b(d) > 235) bright++;
+            else if (r(d) < 90 && g(d) > 45 && g(d) < 105 && b(d) > 85 && b(d) < 150) dark++;
+            else if (i > 4 && bright + dark < i - 6) break;
+        }
+        boolean bar = bright + dark >= 18;
+        Unit u = new Unit(bar ? bx + 42 : bx, y);
+        u.badge = bx;
+        u.hp = bar ? Math.max(0.05f, bright / (float) (bright + dark)) : 1;
+        return u;
     }
 }

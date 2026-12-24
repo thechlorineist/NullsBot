@@ -9,32 +9,49 @@ import java.util.List;
  */
 class Sim {
     static final float DT = 0.25f;
-    static final float TOWER_HP = 30.5f, KING_HP = 48f, TOWER_DPS = 1.36f;
+    static final float TOWER_HP = 30.5f, KING_HP = 48f;
 
     static class Unit {
         Info info;
         boolean mine;
         float x, y, hp, wait;      // wait: sahaya inmesine kalan süre
-        float slow;                // yavaşlatma süresi
-        boolean tower, king;
-        float start;               // başlangıç canı
+        float slow, frozen;        // yavaşlama ve donma süreleri
+        float hide;                // dokunulmazlık (evrimli sürü)
+        float cool;                // sıradaki vuruşa kalan süre
+        float parry;               // Ronin'in savuşturmasına kalan süre
+        float spawn;               // sıradaki birlik çıkarmaya kalan süre
+        boolean tower, king, asleep, shielded;
+        Unit target;
 
         Unit(Info info, boolean mine, float x, float y, float hp, float wait) {
             this.info = info;
             this.mine = mine;
             this.x = x;
             this.y = y;
-            this.hp = start = hp;
+            this.hp = hp;
             this.wait = wait;
+            cool = info.hit * 0.5f;
+            spawn = info.spawnEvery > 0 ? Math.min(1, info.spawnEvery) : 0;
+            shielded = info == EVO;
         }
 
         Unit copy() {
             Unit u = new Unit(info, mine, x, y, hp, wait);
+            u.slow = slow;
+            u.frozen = frozen;
+            u.hide = hide;
+            u.cool = cool;
+            u.parry = parry;
+            u.spawn = spawn;
             u.tower = tower;
             u.king = king;
-            u.slow = slow;
-            u.start = start;
+            u.asleep = asleep;
+            u.shielded = shielded;
             return u;
+        }
+
+        boolean structure() {
+            return tower || info.building;
         }
     }
 
@@ -43,51 +60,61 @@ class Sim {
         float x, y, time, damage, towerDamage;
         float radius;              // daire için
         float width, length;       // dikdörtgen için
+        float freeze;              // vurduklarını dondurur
         boolean mine = true;
     }
 
-    private static final Info TOWER;
+    private static final Info EVO = Info.of("horde-evo"), RONIN = Info.of("ronin"),
+            ICE = Info.of("ice-wizard"), HUT = Info.of("goblin-hut"), PRINCESS = Info.of("inferno-tower");
 
-    static {
-        TOWER = Info.of("inferno-tower");
-    }
-
-    final List<Unit> units = new ArrayList<>();
+    List<Unit> units = new ArrayList<>();
     final List<Spell> spells = new ArrayList<>();
     float time = 0;
-    float myTowerDamage = 0, enemyTowerDamage = 0;
-    int myTowersLost = 0, enemyTowersLost = 0;
 
-    /** Dört prenses kulesinin can oranları (0 = yıkık) ile kurar. */
+    /** Dört prenses kulesinin (0 = yıkık) ve iki kralın can oranlarıyla kurar. */
     static Sim create(float myLeft, float myRight, float enemyLeft, float enemyRight) {
+        return create(new float[]{myLeft, myRight, enemyLeft, enemyRight}, 1, 1, false, false);
+    }
+
+    static Sim create(float[] t, float myKing, float enemyKing, boolean myAwake, boolean enemyAwake) {
         Sim s = new Sim();
-        s.tower(true, 3.5f, -9.5f, myLeft * TOWER_HP, false);
-        s.tower(true, 14.5f, -9.5f, myRight * TOWER_HP, false);
-        s.tower(false, 3.5f, 9.5f, enemyLeft * TOWER_HP, false);
-        s.tower(false, 14.5f, 9.5f, enemyRight * TOWER_HP, false);
-        s.tower(true, 9, -13, KING_HP, true);
-        s.tower(false, 9, 13, KING_HP, true);
+        s.tower(true, 3.5f, -9.5f, t[0] * TOWER_HP, false, false);
+        s.tower(true, 14.5f, -9.5f, t[1] * TOWER_HP, false, false);
+        s.tower(false, 3.5f, 9.5f, t[2] * TOWER_HP, false, false);
+        s.tower(false, 14.5f, 9.5f, t[3] * TOWER_HP, false, false);
+        s.tower(true, 9, -13, myKing * KING_HP, true, !myAwake && t[0] > 0 && t[1] > 0);
+        s.tower(false, 9, 13, enemyKing * KING_HP, true, !enemyAwake && t[2] > 0 && t[3] > 0);
         return s;
     }
 
-    private void tower(boolean mine, float x, float y, float hp, boolean king) {
+    private void tower(boolean mine, float x, float y, float hp, boolean king, boolean asleep) {
         if (hp <= 0) return;
-        Unit u = new Unit(TOWER, mine, x, y, hp, 0);
+        Unit u = new Unit(PRINCESS, mine, x, y, hp, 0);
         u.tower = true;
         u.king = king;
+        u.asleep = asleep;
+        u.cool = 0.4f;
         units.add(u);
     }
 
     Sim copy() {
         Sim s = new Sim();
-        for (Unit u : units) s.units.add(u.copy());
+        for (int i = 0; i < units.size(); i++) s.units.add(units.get(i).copy());
         s.spells.addAll(spells);
         s.time = time;
-        s.myTowerDamage = myTowerDamage;
-        s.enemyTowerDamage = enemyTowerDamage;
-        s.myTowersLost = myTowersLost;
-        s.enemyTowersLost = enemyTowersLost;
         return s;
+    }
+
+    /** Kule canı: 0 bizim sol, 1 bizim sağ, 2 rakip sol, 3 rakip sağ, 4 bizim kral, 5 rakip kral. */
+    float[] towers() {
+        float[] t = new float[6];
+        for (int i = 0; i < units.size(); i++) {
+            Unit u = units.get(i);
+            if (!u.tower) continue;
+            if (u.king) t[u.mine ? 4 : 5] = u.hp / KING_HP;
+            else t[(u.mine ? 0 : 2) + (u.x < 9 ? 0 : 1)] = u.hp / TOWER_HP;
+        }
+        return t;
     }
 
     void run(float seconds) {
@@ -108,96 +135,188 @@ class Sim {
             }
             if (u.hp <= 0) continue;
             if (u.slow > 0) u.slow -= DT;
-            act(u);
-        }
-        for (int i = units.size() - 1; i >= 0; i--) {
-            Unit u = units.get(i);
-            if (u.hp > 0) continue;
-            if (u.tower) {
-                if (u.mine) myTowersLost++;
-                else enemyTowersLost++;
+            if (u.hide > 0) u.hide -= DT;
+            if (u.parry > 0) u.parry -= DT;
+            if (u.info.life > 0 && !u.tower) u.hp -= u.info.hp / u.info.life * DT;
+            if (u.frozen > 0) {
+                u.frozen -= DT;
+                continue;
             }
-            units.remove(i);
+            if (u.info.spawnEvery > 0 && !u.tower) produce(u);
+            if (!u.asleep) act(u);
+        }
+        boolean dead = false;
+        for (int i = 0; i < units.size(); i++) if (units.get(i).hp <= 0) dead = true;
+        if (!dead) return;
+        List<Unit> next = new ArrayList<>(units.size());
+        List<Unit> born = new ArrayList<>();
+        for (int i = 0; i < units.size(); i++) {
+            Unit u = units.get(i);
+            if (u.hp > 0) {
+                next.add(u);
+                continue;
+            }
+            if (u.tower) {
+                if (!u.king) wake(u.mine);
+                continue;
+            }
+            if (u.info.deathUnit != null) {
+                Info c = Info.of(u.info.deathUnit);
+                for (int k = 0; k < u.info.deathCount; k++) {
+                    born.add(new Unit(c, u.mine, u.x + (k % 3 - 1) * 0.6f, u.y + (k / 3) * 0.5f, c.hp, 0.5f));
+                }
+            }
+            if (u.info.deathDamage > 0) blast(u, u.info.deathDamage, 3);
+        }
+        if (next.size() < 40) next.addAll(born);
+        units = next;
+    }
+
+    private void wake(boolean mine) {
+        for (int i = 0; i < units.size(); i++) {
+            Unit u = units.get(i);
+            if (u.king && u.mine == mine) u.asleep = false;
+        }
+    }
+
+    private void produce(Unit u) {
+        u.spawn -= DT;
+        if (u.spawn > 0) return;
+        if (u.info == HUT) {
+            // Kulübe yalnız 6 kare içinde rakip varken mızraklı goblin çıkarır
+            boolean near = false;
+            for (int i = 0; i < units.size() && !near; i++) {
+                Unit e = units.get(i);
+                near = e.mine != u.mine && !e.tower && e.hp > 0 && e.wait <= 0 && dist(e, u) < 6.3f;
+            }
+            if (!near) {
+                u.spawn = 0.25f;
+                return;
+            }
+        }
+        u.spawn = u.info.spawnEvery;
+        if (units.size() > 36) return;
+        Info c = Info.of(u.info.spawnUnit);
+        for (int k = 0; k < u.info.spawnCount; k++) {
+            units.add(new Unit(c, u.mine, u.x + (k - (u.info.spawnCount - 1) / 2f) * 0.7f,
+                    u.y + (u.mine ? 1 : -1), c.hp, 0.5f));
         }
     }
 
     private void act(Unit u) {
-        Unit target = null, goal = null;
-        float best = 1e9f, far = 1e9f;
         float range = u.tower ? (u.king ? 7 : 7.5f) : u.info.range;
         boolean hitsAir = u.tower || u.info.hitsAir;
-        for (int i = 0; i < units.size(); i++) {
-            Unit e = units.get(i);
-            if (e.mine == u.mine || e.hp <= 0 || e.wait > 0) continue;
-            if (e.info.air && !hitsAir) continue;
-            boolean structure = e.tower || e.info.building;
-            if (u.info.onlyBuildings && !structure) continue;
-            float d = dist(u, e);
-            if (structure && d < far) {
-                far = d;
-                goal = e;
+        float speed = u.slow > 0 ? 0.65f : u.hide > 0 ? 0.67f : 1;
+        u.cool -= DT * speed;
+
+        // Menzildeki hedefini bırakma
+        Unit t = u.target;
+        if (t != null && (t.hp <= 0 || t.hide > 0 || dist(u, t) > range + body(t) + 0.3f)) t = null;
+        if (t == null) {
+            Unit goal = null;
+            float best = 1e9f, far = 1e9f;
+            float sight = u.tower || u.info.building ? range : u.info.onlyBuildings ? 6.5f : Math.max(5.5f, range);
+            for (int i = 0; i < units.size(); i++) {
+                Unit e = units.get(i);
+                if (e.mine == u.mine || e.hp <= 0 || e.wait > 0 || e.hide > 0) continue;
+                if (e.info.air && !hitsAir) continue;
+                boolean structure = e.structure();
+                if (u.info.onlyBuildings && !structure) continue;
+                float d = dist(u, e);
+                if (e.tower && d < far) {
+                    far = d;
+                    goal = e;
+                }
+                if (d - body(e) < best && d - body(e) <= sight) {
+                    best = d - body(e);
+                    t = e;
+                }
             }
-            float sight = u.tower || u.info.building ? range : Math.max(5.5f, range);
-            if (d < best && (d <= sight || u.info.onlyBuildings)) {
-                best = d;
-                target = e;
-            }
+            if (t == null) t = goal;
+            u.target = t;
         }
-        if (target == null) target = goal;
-        if (target == null) return;
-        float d = dist(u, target);
-        float body = target.tower ? 1.4f : target.info.building ? 0.9f : 0.4f;
-        float speed = u.slow > 0 ? 0.65f : 1;
-        if (d <= range + body) {
-            hit(u, target, (u.tower ? TOWER_DPS : u.info.dps) * speed * DT);
-        } else if (!u.tower && !u.info.building) {
-            walk(u, target, u.info.speed * speed * DT);
+        if (t == null) return;
+        if (dist(u, t) <= range + body(t)) {
+            if (u.cool <= 0) {
+                u.cool = u.tower ? 0.8f : u.info.hit;
+                hit(u, t);
+            }
+        } else if (!u.tower && !u.info.building && u.info.speed > 0) {
+            walk(u, t, u.info.speed * speed * DT);
         }
     }
 
-    private void hit(Unit u, Unit t, float damage) {
-        if (u.info.name.equals("electro-spirit") || u.info.name.equals("fire-spirit")
-                || u.info.name.equals("ice-spirit") || u.info.name.equals("heal-spirit")) {
-            // Ruhlar tek seferde patlar; elektro ruh 9 hedefe kadar seker
-            float r = u.info.name.equals("electro-spirit") ? 4 : 2.3f;
+    private static float body(Unit t) {
+        return t.tower ? 1.4f : t.info.building ? 0.9f : 0.4f;
+    }
+
+    private void hit(Unit u, Unit t) {
+        if (u.info.suicide) {
+            String n = u.info.name;
+            float damage = n.equals("battle-ram") ? 4 : n.equals("wall-breaker") ? 3.2f
+                    : n.equals("skeleton-barrel") ? 1.5f : n.equals("fire-spirit") ? 2.1f : 1;
+            float r = n.equals("electro-spirit") ? 4 : n.equals("battle-ram") ? 0 : 2;
             int left = 9;
-            for (int i = 0; i < units.size() && left > 0; i++) {
-                Unit e = units.get(i);
-                if (e.mine == u.mine || e.wait > 0 || (e != t && (e.tower || dist(e, t) > r))) continue;
-                damage(e, 1);
-                e.slow = Math.max(e.slow, 1);
-                left--;
+            damage(u, t, damage);
+            if (r > 0) {
+                for (int i = 0; i < units.size() && left > 1; i++) {
+                    Unit e = units.get(i);
+                    if (e == t || e.mine == u.mine || e.wait > 0 || e.tower || e.hide > 0) continue;
+                    if (e.info.air && !u.info.hitsAir || dist(e, t) > r) continue;
+                    damage(u, e, damage);
+                    stun(e, n);
+                    left--;
+                }
             }
+            stun(t, n);
             u.hp = 0;
             return;
         }
-        boolean ice = u.info.name.equals("ice-wizard");
-        damage(t, damage);
-        if (ice) t.slow = 2;
-        // Ronin yakın dövüş hasarının bir kısmını savuşturup geri yansıtır
-        if (t.info.name.equals("ronin") && u.info.range < 2 && !u.info.air && !u.tower) {
-            t.hp += damage * 0.4f;
-            u.hp -= damage * 0.8f;
-        }
+        float damage = u.tower ? 1.09f : u.info.dps * u.info.hit;
+        damage(u, t, damage);
+        if (u.info == ICE) t.slow = 2.5f;
         if (!u.tower && u.info.splash > 0) {
             for (int i = 0; i < units.size(); i++) {
                 Unit e = units.get(i);
-                if (e == t || e.mine == u.mine || e.tower || e.wait > 0) continue;
+                if (e == t || e.mine == u.mine || e.tower || e.wait > 0 || e.hide > 0) continue;
                 if (e.info.air && !u.info.hitsAir) continue;
                 if (dist(e, t) <= u.info.splash) {
-                    damage(e, damage);
-                    if (ice) e.slow = 2;
+                    damage(u, e, damage);
+                    if (u.info == ICE) e.slow = 2.5f;
                 }
             }
         }
     }
 
-    private void damage(Unit t, float amount) {
-        float real = Math.min(t.hp, amount);
+    private static void stun(Unit t, String by) {
+        if (by.equals("ice-spirit")) t.frozen = Math.max(t.frozen, 1);
+        else if (by.equals("electro-spirit")) {
+            t.frozen = Math.max(t.frozen, 0.5f);
+            t.cool = t.info.hit;
+        }
+    }
+
+    private void damage(Unit by, Unit t, float amount) {
+        if (t.hide > 0) return;
+        // Ronin 3,5 saniyede bir yerdeki yakın dövüşçünün vuruşunu iki katıyla geri yollar
+        if (t.info == RONIN && by != null && t.parry <= 0 && !by.tower && !by.info.air && by.info.range < 2) {
+            t.parry = 3.5f;
+            by.hp -= amount * 2;
+            return;
+        }
         t.hp -= amount;
-        if (t.tower) {
-            if (t.mine) myTowerDamage += real;
-            else enemyTowerDamage += real;
+        if (t.king) t.asleep = false;
+        if (t.shielded && t.hp > 0) {
+            t.shielded = false;
+            t.hide = 3;
+        }
+    }
+
+    private void blast(Unit by, float amount, float radius) {
+        for (int i = 0; i < units.size(); i++) {
+            Unit e = units.get(i);
+            if (e.mine == by.mine || e.hp <= 0 || e.wait > 0) continue;
+            if (dist(e, by) <= radius + (e.tower ? 1 : 0)) damage(null, e, amount);
         }
     }
 
@@ -231,10 +350,12 @@ class Sim {
                 float r = s.radius + (e.tower ? 1.2f : 0.3f);
                 in = (e.x - s.x) * (e.x - s.x) + (e.y - s.y) * (e.y - s.y) <= r * r;
             } else {
-                in = !e.info.air && Math.abs(e.x - s.x) <= s.width / 2 + 0.3f
-                        && e.y >= s.y - 0.5f && e.y <= s.y + s.length + 0.3f;
+                float a = s.mine ? s.y - 0.5f : s.y - s.length - 0.3f, b = s.mine ? s.y + s.length + 0.3f : s.y + 0.5f;
+                in = !e.info.air && Math.abs(e.x - s.x) <= s.width / 2 + 0.3f && e.y >= a && e.y <= b;
             }
-            if (in) damage(e, e.tower ? s.towerDamage : s.damage);
+            if (!in) continue;
+            damage(null, e, e.tower ? s.towerDamage : s.damage);
+            if (s.freeze > 0) e.frozen = Math.max(e.frozen, s.freeze);
         }
     }
 

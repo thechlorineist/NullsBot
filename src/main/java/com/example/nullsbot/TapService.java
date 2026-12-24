@@ -42,6 +42,7 @@ public class TapService extends AccessibilityService {
     private UnitNet net;
     private Recorder recorder;
     private String problem = "";
+    private long seeMs = 0;
     private String lastMove = "-";
     private boolean inMatch = false;
     private int emptyTicks = 0;
@@ -52,7 +53,7 @@ public class TapService extends AccessibilityService {
             checkApp();
             // Yanıtı hiç gelmeyen bir görüntü isteği botu kilitlemesin
             if (inGame && (!busy || SystemClock.uptimeMillis() - busySince > 4000)) readScreen();
-            handler.postDelayed(this, 450);
+            handler.postDelayed(this, 360);
         }
     };
 
@@ -63,6 +64,7 @@ public class TapService extends AccessibilityService {
         recorder = new Recorder(this);
         worker.execute(() -> {
             try {
+                vision.judge = new BadgeNet(getAssets().open("badge.bin"));
                 cards = new Cards(getAssets().open("cards.bin"));
                 net = new UnitNet(getAssets().open("units.onnx"), getAssets().open("units.txt"));
             } catch (Throwable e) {
@@ -159,6 +161,7 @@ public class TapService extends AccessibilityService {
     private void look(Bitmap bmp) {
         long now = SystemClock.uptimeMillis();
         vision.read(bmp);
+        seeMs = SystemClock.uptimeMillis() - now;
         int known = 0;
         for (int i = 0; i < 4; i++) {
             hand[i] = cards == null ? -1 : cards.hand(vision, i);
@@ -191,14 +194,9 @@ public class TapService extends AccessibilityService {
 
         StringBuilder text = new StringBuilder("İksir ").append(vision.elixir)
                 .append(" | rakip ~").append(brain.enemyElixir()).append(problem).append('\n');
-        int shown = 0;
-        for (Brain.Track t : brain.tracks) {
-            if (!t.sure() || shown++ >= 3) continue;
-            text.append(t.label()).append(' ');
-        }
-        if (shown == 0) text.append('-');
-        text.append('\n').append(brain.plan.startsWith("bekle") || brain.plan.startsWith("iksir")
-                ? brain.plan : lastMove);
+        String seen = brain.seen();
+        text.append(seen.isEmpty() ? "-" : seen);
+        text.append('\n').append(brain.plan.isEmpty() ? lastMove : brain.plan);
         String s = text.toString();
         handler.post(() -> show(s));
     }
@@ -212,9 +210,22 @@ public class TapService extends AccessibilityService {
     }
 
     private void act(long now, int next, int w, int h) {
-        Brain.Action a = brain.decide(now, vision.elixir, hand, next, vision.enemies, vision.own,
-                vision.towers, vision.ability, vision.doubleElixir);
-        log(now, next, a);
+        Brain.State st = new Brain.State();
+        st.elixir = vision.elixir;
+        st.next = next;
+        st.hand = hand.clone();
+        st.enemies = vision.enemies;
+        st.own = vision.own;
+        st.towers = vision.towers.clone();
+        st.myKing = vision.kings[0];
+        st.enemyKing = vision.kings[1];
+        st.myKingAwake = vision.awake[0];
+        st.enemyKingAwake = vision.awake[1];
+        st.ability = vision.ability.clone();
+        st.doubleElixir = vision.doubleElixir;
+        long before = SystemClock.uptimeMillis();
+        Brain.Action a = brain.decide(now, st);
+        log(now, next, a, SystemClock.uptimeMillis() - before);
         if (a == null) return;
         float sx = w / Vision.W, sy = h / Vision.H;
         GestureDescription.Builder g = new GestureDescription.Builder();
@@ -229,21 +240,27 @@ public class TapService extends AccessibilityService {
         dispatchGesture(g.build(), null, null);
     }
 
-    private void log(long now, int next, Brain.Action a) {
+    private void log(long now, int next, Brain.Action a, long thinkMs) {
         if (!recording) return;
         StringBuilder line = new StringBuilder().append(now).append(" iksir=").append(vision.elixir)
                 .append(vision.doubleElixir ? "x2" : "").append(" el=");
         for (int c : hand) line.append(c).append(',');
         line.append(" sira=").append(next).append(" kule=");
         for (float t : vision.towers) line.append(Math.round(t * 100)).append('/');
+        for (int i = 0; i < 2; i++) line.append(vision.awake[i] ? "K" + Math.round(vision.kings[i] * 100) : "uyku").append('/');
+        line.append(" ms=").append(seeMs).append('+').append(thinkMs).append('+')
+                .append(SystemClock.uptimeMillis() - now);
         line.append(" rakipIksir=").append(brain.enemyElixir()).append(" rakip=");
         for (Vision.Unit u : vision.enemies) {
             line.append((int) u.badge).append(':').append((int) u.y).append(':').append(Math.round(u.hp * 100))
                     .append(':').append(u.label).append(':').append(Math.round(u.score * 100)).append(' ');
         }
         line.append("biz=");
-        for (Vision.Unit u : vision.own) line.append((int) u.x).append(':').append((int) u.y).append(' ');
-        line.append("plan=").append(brain.plan);
+        for (Vision.Unit u : vision.own) {
+            line.append((int) u.badge).append(':').append((int) u.y).append(':').append(Math.round(u.hp * 100))
+                    .append(':').append(u.label).append(' ');
+        }
+        line.append("deste=").append(brain.enemyDeck.keySet()).append(" plan=").append(brain.plan);
         if (a != null) {
             line.append(" HAMLE ").append(a.why).append(' ')
                     .append(a.slot < 0 ? "yetenek" + a.ability : Cards.NAMES[hand[a.slot]])

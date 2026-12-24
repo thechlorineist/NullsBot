@@ -98,3 +98,5 @@ x-bow
 zappy
 minion-giant
 hero-barrel
+ronin
+berserker
