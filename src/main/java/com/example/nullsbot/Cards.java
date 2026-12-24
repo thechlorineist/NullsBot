@@ -5,7 +5,7 @@ import android.graphics.Color;
 
 class Cards {
     static final String[] NAMES = {
-        "Samuray", "Büyücü", "Barbar", "AteşTopu", "Minyon", "Ejder", "Kulübe", "Ruh", "Minyon+"
+        "Ronin", "BuzB", "Fıçı", "Ateş", "Sürü", "Dev", "Kulübe", "Ruh", "Sürü+"
     };
 
     private static final int[][] SIGS = {

@@ -1,21 +1,27 @@
 package com.example.nullsbot;
 
+import java.util.ArrayList;
 import java.util.List;
 
-/** Ne oynanacağına karar verir. Android'e bağlı değildir. */
+/**
+ * Ne oynanacağına karar verir. Android'e bağlı değildir.
+ *
+ * Deste: Ronin (yer, yakın dövüş, havaya vuramaz), Buz Büyücüsü (alan hasarı, yavaşlatır),
+ * Barbar Fıçısı (yalnız yer), Ateş Topu, Minyon Sürüsü (hava, çok hasar, kırılgan),
+ * Minyon Dev (uçar, YALNIZCA binaya saldırır, savunma yapmaz), Goblin Kulübesi, Elektro Ruh.
+ */
 class Brain {
-    static final int SAMURAY = 0, BUYUCU = 1, BARBAR = 2, ATES = 3, MINYON = 4,
-            EJDER = 5, KULUBE = 6, RUH = 7, MINYON_EVO = 8;
+    static final int RONIN = 0, BUZ = 1, FICI = 2, ATES = 3, SURU = 4, DEV = 5,
+            KULUBE = 6, RUH = 7, SURU_EVO = 8;
 
-    //                                 Sam Büy Bar Ateş Min Ejd Kul Ruh Min+
-    private static final int[] COST =   {5, 3, 2, 4, 5, 4, 4, 1, 5};
-    private static final float[] SINGLE = {7, 6, 4, 0, 8, 6, 7, 3, 9};   // tek/iki güçlü rakip
-    private static final float[] SWARM  = {4, 8, 7, 0, 2, 6, 4, 7, 3};   // kalabalık rakip
-    private static final float[] OPEN   = {9, 4, 1, 0, 5, 8, 6, 0, 6};   // atağı başlat
-    private static final float[] FOLLOW = {5, 8, 6, 0, 8, 7, 0, 5, 9};   // atağı destekle
+    //                                 Ron  Buz  Fıçı Ateş Sürü Dev  Kul  Ruh  Sürü+
+    static final int[] COST =         {5,   3,   2,   4,   5,   4,   4,   1,   5};
+    private static final float[] SINGLE = {6.5f, 6, 3.5f, 0, 8, 0, 8, 2.5f, 8.5f};
+    private static final float[] SWARM =  {3.5f, 8, 7,    0, 3, 0, 5, 6,    4};
 
     static final int LEFT_X = 246, RIGHT_X = 941, MIDDLE = 594;
-    private static final int DANGER_Y = 760;      // rozet bunu geçince savun
+    private static final int CROSSING_Y = 880;    // rozet burayı geçince köprüye varmıştır
+    private static final int EARLY_Y = 700;       // kulübe için erken hazırlık
 
     static class Action {
         int slot = -1;           // -1 ise yetenek
@@ -24,64 +30,127 @@ class Brain {
         String why = "";
     }
 
-    private long lastPlay = -10000;
-    private final long[] pushTime = {-100000, -100000};
-    private final int[] spent = {0, 0};
+    /** Birkaç kare boyunca izlenen rakip birlik. */
+    private static class Track {
+        float x, y;
+        long first, last;
+    }
+
+    private final List<Track> tracks = new ArrayList<>();
+    private final List<Integer> queue = new ArrayList<>();   // oynanan kartlar, eskiden yeniye
+    private long started = -1, lastTick = -1, lastPlay = -10000;
+    private float enemyElixir = 5;
+
+    private final int[] spent = {0, 0};                       // savunmaya harcanan
     private final long[] spentTime = {-100000, -100000};
+    private final long[] pushTime = {-100000, -100000};
+    private final int[] pushSpent = {0, 0};
     private final int[] heroLane = {0, 0};
     private final long[] readySince = {-1, -1};
     private int dangerTicks = 0;
     private int lane = 0;
 
-    /** Maç değişince eski bilgileri unut. */
+    private Action pending;                                   // ekrana yansıması beklenen hamle
+    private int pendingCard, pendingElixir;
+
     void reset() {
+        tracks.clear();
+        queue.clear();
+        started = lastTick = -1;
         lastPlay = -10000;
+        enemyElixir = 5;
         for (int i = 0; i < 2; i++) {
-            pushTime[i] = spentTime[i] = -100000;
-            spent[i] = 0;
+            spentTime[i] = pushTime[i] = -100000;
+            spent[i] = pushSpent[i] = 0;
             readySince[i] = -1;
         }
         dangerTicks = 0;
+        pending = null;
+    }
+
+    int enemyElixir() {
+        return Math.round(enemyElixir);
     }
 
     Action decide(long now, int elixir, int[] hand, List<Vision.Unit> enemies,
-                  float leftHp, float rightHp, boolean[] ability) {
+                  List<Vision.Unit> own, float leftHp, float rightHp, boolean[] ability) {
+        follow(now, enemies);
         Action a = useAbility(now, elixir, enemies, ability);
         if (a != null) return a;
-        if (now - lastPlay < 1200) return null;   // önceki kart ekrana yansısın
+        if (now - lastPlay < 1300) return null;
+        confirm(elixir, hand);
 
         Vision.Unit front = null;
         for (Vision.Unit u : enemies) {
-            if (u.y >= DANGER_Y && (front == null || u.y > front.y)) front = u;
+            if (u.y >= EARLY_Y && (front == null || u.y > front.y)) front = u;
         }
         dangerTicks = front == null ? 0 : dangerTicks + 1;
 
         a = fireball(elixir, hand, enemies, leftHp, rightHp, front != null);
-        if (a == null && front != null) {
-            if (dangerTicks < 2) return null;     // tek karelik yanılgıya kanma
-            a = defend(now, elixir, hand, enemies, front);
-        } else if (a == null) {
-            a = attack(now, elixir, hand, enemies, leftHp, rightHp);
+        if (a == null && front != null && dangerTicks >= 2) {
+            a = defend(now, elixir, hand, enemies, own, front);
         }
-        if (a != null) remember(now, hand[a.slot], a);
+        // Savunma sürerken yalnızca iksir taşacaksa atak düşün
+        if (a == null && (front == null || elixir >= 10)) {
+            a = attack(now, elixir, hand, enemies, own, leftHp, rightHp);
+        }
+        if (a != null) remember(now, elixir, hand[a.slot], a);
         return a;
     }
 
+    /** Rakip birlikleri izler; yeni çıkan her grup için rakibin iksirini yaklaşık düşer. */
+    private void follow(long now, List<Vision.Unit> enemies) {
+        if (started < 0) started = now;
+        if (lastTick >= 0) {
+            float perSecond = now - started > 120000 ? 0.71f : 0.36f;
+            enemyElixir = Math.min(10, enemyElixir + (now - lastTick) / 1000f * perSecond);
+        }
+        lastTick = now;
+        List<Track> fresh = new ArrayList<>();
+        for (Vision.Unit u : enemies) {
+            Track near = null;
+            double best = 150;
+            for (Track t : tracks) {
+                double d = Math.hypot(t.x - u.x, t.y - u.y);
+                if (d < best) {
+                    best = d;
+                    near = t;
+                }
+            }
+            if (near == null) {
+                near = new Track();
+                near.first = now;
+                fresh.add(near);
+                tracks.add(near);
+            }
+            near.x = u.x;
+            near.y = u.y;
+            near.last = now;
+        }
+        for (int i = tracks.size() - 1; i >= 0; i--) {
+            if (now - tracks.get(i).last > 2500) tracks.remove(i);
+        }
+        // Aynı anda yan yana çıkanlar bir karttır; ortalama kart 4 iksir sayılır
+        if (!fresh.isEmpty()) enemyElixir = Math.max(0, enemyElixir - 4);
+    }
+
     private Action useAbility(long now, int elixir, List<Vision.Unit> enemies, boolean[] ability) {
-        // 0: buz büyücüsü (sol düğme, 2 iksir), 1: barbar fıçısı (sağ düğme, 1 iksir)
+        // 0: buz büyücüsü (2 iksir, çevredeki rakipleri dondurur), 1: fıçı (1 iksir, tekrar yuvarlanır)
         for (int i = 0; i < 2; i++) {
             if (!ability[i]) {
                 readySince[i] = -1;
                 continue;
             }
             if (readySince[i] < 0) readySince[i] = now;
-            if (elixir < 2 - i || now - readySince[i] < 1000) continue;
-            boolean fight = false;
+            long waited = now - readySince[i];
+            if (elixir < 2 - i || waited < 1500) continue;
+            int near = 0;
             for (Vision.Unit u : enemies) {
-                if (side(u.x) == heroLane[i] && u.y > 540) fight = true;
+                if (side(u.x) == heroLane[i] && u.y > 560) near++;
             }
-            boolean late = now - readySince[i] > 9000;   // kahraman ölmeden kullan
-            if (!fight && !late) continue;
+            // Dondurma pahalı: rakip yoksa saklanır. Fıçı 8 saniye sonra kuleye yuvarlanır.
+            boolean use = i == 0 ? near >= 1 : near >= 1 || waited > 8000;
+            if (!use) continue;
             readySince[i] = now;
             Action a = new Action();
             a.ability = i;
@@ -95,14 +164,13 @@ class Brain {
                             float leftHp, float rightHp, boolean danger) {
         int slot = find(hand, ATES);
         if (slot < 0 || elixir < COST[ATES]) return null;
-        // En kalabalık grubu bul
         int best = 0;
         float bx = 0, by = 0;
         for (Vision.Unit c : enemies) {
             int n = 0;
             float sx = 0, sy = 0;
             for (Vision.Unit u : enemies) {
-                if (Math.hypot(u.x - c.x, u.y - c.y) < 170) {
+                if (Math.hypot(u.x - c.x, u.y - c.y) < 150) {
                     n++;
                     sx += u.x;
                     sy += u.y;
@@ -114,40 +182,49 @@ class Brain {
                 by = sy / n;
             }
         }
-        boolean nearTower = by > 480 && by < 800
+        boolean nearTower = by > 430 && by < 760
                 && (bx < MIDDLE ? leftHp > 0 && Math.abs(bx - LEFT_X) < 170
                 : rightHp > 0 && Math.abs(bx - RIGHT_X) < 170);
-        if (best >= 3 || (best == 2 && nearTower && elixir >= 6)) {
-            return card(slot, bx, by + 130, "ateş: grup");
+        if (best >= 3 || (best == 2 && nearTower && elixir >= 6)
+                || (best == 1 && nearTower && elixir >= 10)) {
+            return card(slot, bx, by + 120, "ateş: grup");
         }
         if (!danger) {
-            if (leftHp > 0 && leftHp <= 0.12f) return card(slot, LEFT_X, 610, "ateş: kule bitir");
-            if (rightHp > 0 && rightHp <= 0.12f) return card(slot, RIGHT_X, 610, "ateş: kule bitir");
+            if (leftHp > 0 && leftHp <= 0.09f) return card(slot, LEFT_X, 610, "ateş: bitir");
+            if (rightHp > 0 && rightHp <= 0.09f) return card(slot, RIGHT_X, 610, "ateş: bitir");
         }
         return null;
     }
 
     private Action defend(long now, int elixir, int[] hand, List<Vision.Unit> enemies,
-                          Vision.Unit front) {
+                          List<Vision.Unit> own, Vision.Unit front) {
         int s = side(front.x);
         int count = 0;
-        for (Vision.Unit u : enemies) {
-            if (side(u.x) == s && u.y > 600) count++;
+        for (Vision.Unit u : enemies) if (side(u.x) == s && u.y > 600) count++;
+        int helpers = 0;
+        for (Vision.Unit u : own) {
+            if (side(u.x) == s && u.y > 750 && Math.abs(u.y - front.y) < 550) helpers++;
         }
-        // Rakibe göre gereğinden fazla iksir harcama
-        int budget = Math.min(10, 3 + 2 * count);
-        int already = now - spentTime[s] < 6000 ? spent[s] : 0;
-        boolean urgent = front.y > 1330;
-        if (already >= budget && !(urgent && elixir >= 7)) return null;
+        boolean early = front.y < CROSSING_Y;
+        boolean urgent = front.y > 1300;
+
+        // Tek rakibe bir kart yeter; yetmediği görülürse ikinci kart gelir
+        float budget = count >= 3 ? 7 : count == 2 ? 7 : 5;
+        long since = now - spentTime[s];
+        float already = since < 7000 ? spent[s] : Math.min(4, helpers * 2);
+        if (already > 0 && already + 1 > budget && !(urgent && since > 3500)) return null;
+        if (already > 0 && since < 2500 && !urgent) return null;
 
         float[] value = count >= 3 ? SWARM : SINGLE;
         int slot = -1;
-        float best = 0;
+        float best = 1.5f;
         for (int i = 0; i < 4; i++) {
             int c = hand[i];
-            if (c < 0 || c == ATES || COST[c] > elixir) continue;
-            float v = value[c] - 0.4f * COST[c];
-            if (urgent && c == KULUBE) v -= 2;
+            if (c < 0 || value[c] <= 0 || COST[c] > elixir) continue;
+            if (early && c != KULUBE) continue;            // köprüyü geçmesini bekle
+            float v = value[c] - 0.5f * COST[c];
+            if (already > 0) v -= Math.max(0, already + COST[c] - budget);
+            if (urgent && c == KULUBE) v -= 3;
             if (v > best) {
                 best = v;
                 slot = i;
@@ -163,76 +240,148 @@ class Brain {
                 x = s == 0 ? 530 : 660;
                 y = 1440;
                 break;
-            case BUYUCU:                          // arkada, güvenli yerde dursun
-                x += s == 0 ? 110 : -110;
-                y = feet + 300;
+            case BUZ:                             // arkada, rakibin ulaşamayacağı yerde
+                x += s == 0 ? 120 : -120;
+                y = feet + 320;
                 break;
-            case EJDER:
-                y = feet + 160;
+            case FICI:                            // ileri doğru yuvarlanır
+                y = feet + 200;
                 break;
-            case BARBAR:                          // ileri yuvarlanır
             case RUH:
-                y = feet + 170;
+                y = feet + 180;
                 break;
-            default:                              // samuray, minyon: üstüne
-                y = feet + 60;
+            default:                              // Ronin ve sürü: rakibin üstüne
+                y = feet + 40;
         }
         return card(slot, x, y, "savunma");
     }
 
     private Action attack(long now, int elixir, int[] hand, List<Vision.Unit> enemies,
-                          float leftHp, float rightHp) {
-        boolean[] far = {false, false};
-        for (Vision.Unit u : enemies) far[side(u.x)] = true;
+                          List<Vision.Unit> own, float leftHp, float rightHp) {
+        boolean weak = enemyElixir <= 3;          // rakip cevap veremez
+        int dev = find(hand, DEV);
 
-        // Süren bir atak ya da savunmadan sağ çıkanlar varsa arkasından destekle
+        // 1) Süren Dev atağını destekle, ama savunmaya iksir bırak
         for (int s = 0; s < 2; s++) {
-            boolean push = now - pushTime[s] < 11000 || now - spentTime[s] < 7000;
-            if (push && elixir >= 6) {
-                int slot = pick(hand, FOLLOW, elixir);
-                if (slot >= 0) {
-                    lane = s;
-                    return card(slot, s == 0 ? LEFT_X : RIGHT_X, 1290, "destek");
+            if (now - pushTime[s] > 13000 || pushSpent[s] >= 9) continue;
+            int slot = -1;
+            float best = 0;
+            for (int i = 0; i < 4; i++) {
+                int c = hand[i];
+                if (c < 0 || c == ATES || c == KULUBE || c == DEV) continue;
+                if (elixir - COST[c] < (weak ? 0 : 2)) continue;
+                float v = c == SURU || c == SURU_EVO ? 8 : c == BUZ ? 7 : c == RONIN ? 6 : c == FICI ? 5 : 3;
+                v -= exposed(hand, i);
+                if (v > best) {
+                    best = v;
+                    slot = i;
                 }
             }
+            if (slot >= 0) return card(slot, s == 0 ? LEFT_X : RIGHT_X, 1290, "destek");
         }
-        if (elixir < 9) return null;
 
-        if (leftHp > 0 && rightHp > 0 && Math.abs(leftHp - rightHp) > 0.05f) {
-            lane = leftHp < rightHp ? 0 : 1;      // zayıf kule
-        } else if (leftHp > 0 != rightHp > 0) {
-            lane = leftHp > 0 ? 0 : 1;            // ayakta kalan kule
-        } else if (far[0] != far[1]) {
-            lane = far[0] ? 0 : 1;                // rakibin hazırlandığı taraf
-        } else {
-            lane = 1 - lane;
+        // 2) Savunmadan sağ çıkanların önüne Dev'i koy (karşı atak)
+        int[] alive = {0, 0};
+        for (Vision.Unit u : own) if (u.y > 700 && u.y < 1200) alive[side(u.x)]++;
+        int s = alive[0] >= alive[1] ? 0 : 1;
+        if (alive[s] > 0 && dev >= 0 && elixir >= (weak ? 4 : 6)) {
+            return card(dev, s == 0 ? LEFT_X : RIGHT_X, 1290, "karşı atak");
         }
-        int slot = pick(hand, OPEN, elixir);
+
+        if (elixir < (weak ? 7 : 10)) return null;   // sabret, iksiri biriktir
+        lane = chooseLane(enemies, leftHp, rightHp);
+        float bridge = lane == 0 ? LEFT_X : RIGHT_X;
+        float back = lane == 0 ? 420 : 770;
+
+        // 3) Yeni atak
+        if (dev >= 0) return card(dev, weak ? bridge : back, weak ? 1290 : 1780, "atak");
+        int ronin = find(hand, RONIN);
+        if (weak && ronin >= 0) return card(ronin, bridge, 1290, "atak");
+
+        // 4) İksir taşmasın: işe yarayan kartla Dev'e doğru döngü yap
+        int slot = -1;
+        float best = -100;
+        for (int i = 0; i < 4; i++) {
+            int c = hand[i];
+            if (c < 0 || c == ATES || c == SURU || c == SURU_EVO) continue;
+            float v = c == KULUBE ? 8 : c == RUH ? 6 : c == BUZ ? 5 : c == FICI ? 4 : 2;
+            v -= exposed(hand, i);
+            if (v > best) {
+                best = v;
+                slot = i;
+            }
+        }
         if (slot < 0) return null;
-        int c = hand[slot];
-        if (c == KULUBE) return card(slot, lane == 0 ? 530 : 660, 1440, "hazırlık");
-        // Güçlü kart arkadan başlasın, gelene kadar iksir dolsun
-        return card(slot, lane == 0 ? 420 : 770, 1780, "atak");
+        if (hand[slot] == KULUBE) return card(slot, lane == 0 ? 530 : 660, 1440, "döngü");
+        return card(slot, hand[slot] == FICI ? bridge : back,
+                hand[slot] == FICI ? 1290 : 1780, "döngü");
     }
 
-    private void remember(long now, int c, Action a) {
+    private int chooseLane(List<Vision.Unit> enemies, float leftHp, float rightHp) {
+        if ((leftHp > 0) != (rightHp > 0)) return leftHp > 0 ? 0 : 1;
+        if (Math.abs(leftHp - rightHp) > 0.05f) return leftHp < rightHp ? 0 : 1;
+        int left = 0, right = 0;
+        for (Vision.Unit u : enemies) {
+            if (side(u.x) == 0) left++;
+            else right++;
+        }
+        if (left != right) return left < right ? 0 : 1;   // rakibin boş bıraktığı taraf
+        return lane;
+    }
+
+    /** Bu kart gidince elde savunma kalmıyorsa ceza. Sıradaki kart döngüden bilinir. */
+    private float exposed(int[] hand, int slot) {
+        for (int i = 0; i < 4; i++) if (i != slot && defender(hand[i])) return 0;
+        int next = queue.size() >= 4 ? queue.get(queue.size() - 4) : -1;
+        return defender(next) ? 1 : 4;
+    }
+
+    private static boolean defender(int c) {
+        return c >= 0 && SINGLE[c] >= 6;
+    }
+
+    private void remember(long now, int elixir, int c, Action a) {
         lastPlay = now;
+        pending = a;
+        pendingCard = c;
+        pendingElixir = elixir;
         int s = side(a.x);
-        if (c == ATES) return;
-        if (now - spentTime[s] >= 6000) spent[s] = 0;
         if (a.why.equals("savunma")) {
+            if (now - spentTime[s] >= 7000) spent[s] = 0;
             spent[s] += COST[c];
             spentTime[s] = now;
-        } else if (c != KULUBE) {
+        } else if (a.why.equals("destek")) {
+            pushSpent[s] += COST[c];
+        } else if (a.why.endsWith("atak")) {
             pushTime[s] = now;
+            pushSpent[s] = COST[c];
         }
-        if (c == BUYUCU || c == BARBAR) {
-            int i = c == BUYUCU ? 0 : 1;
-            heroLane[i] = s;
-        }
+        if (c == BUZ) heroLane[0] = s;
+        if (c == FICI) heroLane[1] = s;
     }
 
-    private Action card(int slot, float x, float y, String why) {
+    /** Kart hâlâ eldeyse ve iksir düşmediyse hamle olmamıştır; hesabı geri al. */
+    private void confirm(int elixir, int[] hand) {
+        if (pending == null) return;
+        Action a = pending;
+        pending = null;
+        if (hand[a.slot] == pendingCard && elixir >= pendingElixir) {
+            int s = side(a.x);
+            if (a.why.equals("savunma")) {
+                spent[s] -= COST[pendingCard];
+                if (spent[s] <= 0) spentTime[s] = -100000;
+            } else if (a.why.equals("destek")) {
+                pushSpent[s] -= COST[pendingCard];
+            } else if (a.why.endsWith("atak")) {
+                pushTime[s] = -100000;
+            }
+            return;
+        }
+        queue.add(pendingCard);
+        if (queue.size() > 8) queue.remove(0);
+    }
+
+    private static Action card(int slot, float x, float y, String why) {
         Action a = new Action();
         a.slot = slot;
         a.x = Math.max(70, Math.min(1110, x));
@@ -247,20 +396,6 @@ class Brain {
         }
         if (a.y > 1610 && a.x > 440 && a.x < 750) a.y = 1600;
         return a;
-    }
-
-    private static int pick(int[] hand, float[] value, int elixir) {
-        int slot = -1;
-        float best = 0;
-        for (int i = 0; i < 4; i++) {
-            int c = hand[i];
-            if (c < 0 || COST[c] > elixir) continue;
-            if (value[c] > best) {
-                best = value[c];
-                slot = i;
-            }
-        }
-        return slot;
     }
 
     private static int find(int[] hand, int c) {

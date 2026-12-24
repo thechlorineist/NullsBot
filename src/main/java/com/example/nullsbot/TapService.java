@@ -27,6 +27,7 @@ public class TapService extends AccessibilityService {
     private final int[] hand = {-1, -1, -1, -1};
     private final Vision vision = new Vision();
     private final Brain brain = new Brain();
+    private Recorder recorder;
     private String lastMove = "-";
 
     private final Runnable loop = new Runnable() {
@@ -40,20 +41,21 @@ public class TapService extends AccessibilityService {
 
     @Override
     protected void onServiceConnected() {
+        recorder = new Recorder(this);
         label = new TextView(this);
-        label.setTextSize(14);
+        label.setTextSize(10);
         label.setTextColor(Color.WHITE);
-        label.setPadding(20, 16, 20, 16);
+        label.setPadding(12, 6, 6, 6);
         label.setVisibility(View.GONE);
         label.setOnClickListener(v -> {
-            botOn = !botOn;
-            brain.reset();
+            setBot(!botOn);
             updateLabel();
         });
         updateLabel();
 
         WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                // Kral kulesinin arkasını kapatmasın diye dar tutulur
+                getResources().getDisplayMetrics().widthPixels * 38 / 100,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -64,21 +66,24 @@ public class TapService extends AccessibilityService {
         handler.post(loop);
     }
 
+    private void setBot(boolean on) {
+        if (on == botOn) return;
+        botOn = on;
+        brain.reset();
+        lastMove = "-";
+        if (on) recorder.start();
+        else recorder.stop();
+    }
+
     private void updateLabel() {
         StringBuilder text = new StringBuilder(botOn ? "BOT AÇIK" : "BOT KAPALI");
-        text.append(" | İksir: ").append(vision.elixir)
-                .append(" | ").append(lastMove).append('\n');
+        text.append(" | İksir ").append(vision.elixir).append('\n');
         for (int card : hand) {
             text.append(card < 0 ? "?" : Cards.NAMES[card]).append(' ');
         }
-        int left = 0, right = 0;
-        for (Vision.Unit u : vision.enemies) {
-            if (Brain.side(u.x) == 0) left++;
-            else right++;
-        }
-        text.append("\nRakip: sol ").append(left).append(", sağ ").append(right)
-                .append(" | Kule: %").append(Math.round(vision.leftHp * 100))
-                .append(" %").append(Math.round(vision.rightHp * 100));
+        text.append("\nRakip ").append(vision.enemies.size())
+                .append(" | iksiri ~").append(brain.enemyElixir())
+                .append("\n").append(lastMove);
         label.setText(text.toString());
         label.setBackgroundColor(botOn
                 ? Color.argb(200, 0, 120, 0)
@@ -92,7 +97,7 @@ public class TapService extends AccessibilityService {
         if (app.equals(getPackageName())) return;
         inGame = app.equals(GAME);
         if (!inGame) {
-            botOn = false;
+            setBot(false);
             updateLabel();
         }
         label.setVisibility(inGame ? View.VISIBLE : View.GONE);
@@ -109,7 +114,10 @@ public class TapService extends AccessibilityService {
                             Bitmap bmp = hw.copy(Bitmap.Config.ARGB_8888, false);
                             vision.read(bmp);
                             for (int i = 0; i < 4; i++) hand[i] = Cards.identify(bmp, i);
-                            if (botOn && inGame) act(bmp.getWidth(), bmp.getHeight());
+                            if (botOn && inGame) {
+                                recorder.frame(bmp, SystemClock.uptimeMillis());
+                                act(bmp.getWidth(), bmp.getHeight());
+                            }
                             updateLabel();
                             bmp.recycle();
                             hw.recycle();
@@ -128,14 +136,29 @@ public class TapService extends AccessibilityService {
     }
 
     private void act(int w, int h) {
-        Brain.Action a = brain.decide(SystemClock.uptimeMillis(), vision.elixir, hand,
-                vision.enemies, vision.leftHp, vision.rightHp, vision.ability);
+        long now = SystemClock.uptimeMillis();
+        Brain.Action a = brain.decide(now, vision.elixir, hand, vision.enemies, vision.own,
+                vision.leftHp, vision.rightHp, vision.ability);
+        StringBuilder line = new StringBuilder().append(now)
+                .append(" iksir=").append(vision.elixir).append(" el=");
+        for (int c : hand) line.append(c).append(',');
+        line.append(" kule=").append(vision.leftHp).append('/').append(vision.rightHp)
+                .append(" rakipIksir=").append(brain.enemyElixir()).append(" rakip=");
+        for (Vision.Unit u : vision.enemies) line.append((int) u.x).append(':').append((int) u.y).append(' ');
+        line.append("biz=");
+        for (Vision.Unit u : vision.own) line.append((int) u.x).append(':').append((int) u.y).append(' ');
+        if (a != null) {
+            line.append("HAMLE ").append(a.why).append(' ')
+                    .append(a.slot < 0 ? "yetenek" + a.ability : Cards.NAMES[hand[a.slot]])
+                    .append(' ').append((int) a.x).append(':').append((int) a.y);
+        }
+        recorder.log(line.toString());
         if (a == null) return;
         float sx = w / Vision.W, sy = h / Vision.H;
         GestureDescription.Builder g = new GestureDescription.Builder();
         if (a.slot < 0) {
             g.addStroke(tap((a.ability == 0 ? 123 : 1070) * sx, 2065 * sy, 0));
-            lastMove = a.why + (a.ability == 0 ? " Büyücü" : " Barbar");
+            lastMove = a.why + (a.ability == 0 ? " BuzB" : " Fıçı");
         } else {
             g.addStroke(tap((370f + 223.3f * a.slot) * sx, 2345 * sy, 0));
             g.addStroke(tap(a.x * sx, a.y * sy, 250));
@@ -159,6 +182,7 @@ public class TapService extends AccessibilityService {
     @Override
     public void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        if (recorder != null) recorder.close();
         if (label != null) getSystemService(WindowManager.class).removeView(label);
         super.onDestroy();
     }

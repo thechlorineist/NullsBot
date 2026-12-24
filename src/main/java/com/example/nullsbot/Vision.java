@@ -10,7 +10,7 @@ class Vision {
     static final float W = 1189f;
     static final float H = 2576f;
     private static final int STEP = 3;
-    private static final int LEFT = 30, RIGHT = 1160, TOP = 300, BOTTOM = 1800;
+    private static final int LEFT = 30, RIGHT = 1160, TOP = 170, BOTTOM = 1800;
 
     /** Bir rakip birliğin seviye rozeti (birlik bunun yaklaşık 90 birim altındadır). */
     static class Unit {
@@ -29,6 +29,7 @@ class Vision {
     float leftHp, rightHp;               // rakip kulelerin canı, 0..1 (0 = yıkık)
     final boolean[] ability = {false, false};
     List<Unit> enemies = new ArrayList<>();
+    List<Unit> own = new ArrayList<>();  // yalnızca can çubuğu görünen birliklerimiz
 
     void read(Bitmap b) {
         w = b.getWidth();
@@ -41,6 +42,7 @@ class Vision {
         ability[0] = readAbility(32);
         ability[1] = readAbility(978);
         enemies = findEnemies();
+        own = findOwn();
     }
 
     private int at(float x, float y) {
@@ -105,7 +107,36 @@ class Vision {
     private static boolean ignored(int x, int y) {
         if (x > 1070 && y > 860 && y < 1400) return true;             // taç sayacı
         if (y > 440 && y < 510 && ((x > 140 && x < 350) || (x > 840 && x < 1050))) return true;
-        return y < 375 && x < 640;                                    // kendi yazımız
+        if (x > 970 && y < 275) return true;                          // süre kutusu
+        return y < 360 && x < 460;                                    // kendi yazımız, rakip adı
+    }
+
+    /** Açık mavi can çubuklarını arar (kulelerimizinki hariç). */
+    private List<Unit> findOwn() {
+        List<Unit> found = new ArrayList<>();
+        for (int y = 300; y < 1800; y += STEP) {
+            if (y > 1585 && y < 1630) continue;
+            int run = 0;
+            for (int x = LEFT; x <= RIGHT; x += STEP) {
+                int c = at(x, y);
+                boolean bar = x < 1070 && Math.abs(r(c) - 112) < 12
+                        && Math.abs(g(c) - 209) < 10 && b(c) > 243;
+                if (bar) {
+                    run++;
+                    continue;
+                }
+                if (run >= 4 && run < 45) {
+                    float ux = x - run * STEP / 2f;
+                    boolean known = false;
+                    for (Unit u : found) {
+                        if (Math.abs(u.y - y) < 20 && Math.abs(u.x - ux) < 50) known = true;
+                    }
+                    if (!known) found.add(new Unit(ux, y));
+                }
+                run = 0;
+            }
+        }
+        return found;
     }
 
     /** Kırmızı zeminli, içinde beyaz rakam olan kare rozetleri arar. */
